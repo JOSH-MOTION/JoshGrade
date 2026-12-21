@@ -165,6 +165,12 @@ impl Hit {
 
 /// Count shared landmarks per time difference (b relative to a).
 pub fn best_lag(a: &[(u32, u32)], b: &[(u32, u32)]) -> Option<Hit> {
+    top_lags(a, b, 1).into_iter().next()
+}
+
+/// The `k` time differences with the most shared landmarks (each at least 1 s from the others),
+/// best first. `second` is the best count outside the reported lag's neighbourhood.
+pub fn top_lags(a: &[(u32, u32)], b: &[(u32, u32)], k: usize) -> Vec<Hit> {
     const MAX_RUN: usize = 24; // very common hashes say nothing
     let mut votes: Vec<i32> = Vec::new();
     let (mut i, mut j) = (0, 0);
@@ -189,7 +195,7 @@ pub fn best_lag(a: &[(u32, u32)], b: &[(u32, u32)]) -> Option<Hit> {
         }
     }
     if votes.is_empty() {
-        return None;
+        return Vec::new();
     }
     votes.sort_unstable();
     // counts per lag
@@ -201,21 +207,26 @@ pub fn best_lag(a: &[(u32, u32)], b: &[(u32, u32)]) -> Option<Hit> {
         }
     }
     let at = |lag: i32| lags.binary_search_by_key(&lag, |l| l.0).map(|i| lags[i].1).unwrap_or(0);
-    let (mut best_lag, mut best) = (0, 0u32);
-    for &(l, _) in &lags {
-        let c = at(l - 1) + at(l) + at(l + 1);
-        if c > best {
-            best = c;
-            best_lag = l;
+    let mut scored: Vec<(i32, u32)> = lags.iter().map(|&(l, _)| (l, at(l - 1) + at(l) + at(l + 1))).collect();
+    scored.sort_by(|x, y| y.1.cmp(&x.1).then(x.0.cmp(&y.0)));
+    let far = (1.0 / frame_secs()) as i32; // 1 s
+    let mut picked: Vec<(i32, u32)> = Vec::new();
+    for &(l, c) in &scored {
+        if picked.len() >= k.max(1) + 1 {
+            break;
+        }
+        if picked.iter().all(|p| (p.0 - l).abs() > far) {
+            picked.push((l, c));
         }
     }
-    let mut second = 0u32;
-    for &(l, _) in &lags {
-        if (l - best_lag).abs() > 4 {
-            second = second.max(at(l - 1) + at(l) + at(l + 1));
-        }
+    let mut out = Vec::new();
+    for (i, &(l, c)) in picked.iter().enumerate().take(k.max(1)) {
+        // best count anywhere clearly away from this lag
+        let second = scored.iter().find(|s| (s.0 - l).abs() > 4).map(|s| s.1).unwrap_or(0);
+        let _ = i;
+        out.push(Hit { lag: l as i64, count: c, second });
     }
-    Some(Hit { lag: best_lag as i64, count: best, second })
+    out
 }
 
 #[cfg(test)]

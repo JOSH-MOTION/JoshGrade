@@ -33,6 +33,8 @@ struct Entry {
     seg: Mutex<Option<(grade_core::lens::Lens, Arc<masks::Segments>)>>,
     /// Lateral chromatic aberration found in this photo (red, blue scale), when asked for.
     ca: Mutex<Option<(f32, f32)>>,
+    /// Half-size copy for quick renders while a slider is moving.
+    small: std::sync::OnceLock<Photo>,
 }
 
 impl Entry {
@@ -59,13 +61,17 @@ impl Entry {
         *self.ca.lock().unwrap().get_or_insert_with(|| grade_core::lens::estimate_ca(&self.photo))
     }
 
-    /// Lens corrections on a whole photo-sized buffer.
-    fn lensed(&self, p: &Photo, l: &grade_core::lens::Lens) -> Photo {
+    fn small(&self) -> &Photo {
+        self.small.get_or_init(|| grade_core::output::resize_long(&self.photo, (self.photo.width.max(self.photo.height) / 2).max(400)))
+    }
+
+    /// Lens corrections on a whole photo-sized buffer (no copy when there are none).
+    fn lensed<'p>(&self, p: &'p Photo, l: &grade_core::lens::Lens) -> std::borrow::Cow<'p, Photo> {
         if !l.active() {
-            return p.clone();
+            return std::borrow::Cow::Borrowed(p);
         }
         let ca = if l.remove_ca { self.ca() } else { (0.0, 0.0) };
-        grade_core::lens::apply_window(p, l, ca, &grade_core::lens::Window::whole(p), p.width as usize, p.height as usize)
+        std::borrow::Cow::Owned(grade_core::lens::apply_window(p, l, ca, &grade_core::lens::Window::whole(p), p.width as usize, p.height as usize))
     }
 
     /// The photo to grade: the original, or the retouched copy when retouch is on.
@@ -107,6 +113,8 @@ struct RetouchInfo {
 #[derive(Default)]
 struct AppState {
     cache: Mutex<HashMap<String, Arc<Entry>>>,
+    /// Paths in the cache, oldest first (the oldest is dropped when it is full).
+    order: Mutex<std::collections::VecDeque<String>>,
     cancel: Mutex<bool>,
     /// Full-resolution copy of the photo being zoomed into (path + retouch settings).
     full: Mutex<Option<(String, RetouchSettings, Arc<Photo>)>>,
@@ -145,6 +153,8 @@ struct PreviewResult {
     /// Full-resolution size of the (turned) photo, for 100% zoom.
     full_width: u32,
     full_height: u32,
+    /// A quick half-size render made while a slider moves (scopes and report not updated).
+    draft: bool,
 }
 
 #[derive(Deserialize)]
@@ -184,8 +194,15 @@ fn png_url(img: &image::RgbaImage) -> Result<String, String> {
     Ok(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(buf.into_inner())))
 }
 
+/// Photos kept decoded at once: the one being edited, its neighbours and a few recent ones.
+/// Each holds about 25–70 MB (more with retouch or AI masks).
+const CACHE_PHOTOS: usize = 5;
+
 fn cached(state: &AppState, path: &str) -> Result<Arc<Entry>, String> {
     if let Some(v) = state.cache.lock().unwrap().get(path) {
+        let mut o = state.order.lock().unwrap();
+        o.retain(|p| p != path);
+        o.push_back(path.to_string());
         return Ok(v.clone());
     }
     // decoded straight to screen size (RAW: shrunk before the slow colour steps)
@@ -194,12 +211,22 @@ fn cached(state: &AppState, path: &str) -> Result<Arc<Entry>, String> {
     let before_url = jpeg_url(&photo, 88)?;
     let before_scopes = scopes::compute(&photo);
     let before_measure = report::measure(&photo);
-    let entry = Arc::new(Entry { photo, analysis, before_url, before_scopes, before_measure, faces: Mutex::new(None), retouched: Mutex::new(None), seg: Mutex::new(None), ca: Mutex::new(None), full_dims });
+    let entry = Arc::new(Entry { photo, analysis, before_url, before_scopes, before_measure, faces: Mutex::new(None), retouched: Mutex::new(None), seg: Mutex::new(None), ca: Mutex::new(None), full_dims, small: Default::default() });
     let mut c = state.cache.lock().unwrap();
-    if c.len() > 16 {
-        c.clear(); // keep memory bounded
+    let mut o = state.order.lock().unwrap();
+    while c.len() >= CACHE_PHOTOS {
+        match o.pop_front() {
+            Some(old) => {
+                c.remove(&old);
+            }
+            None => {
+                c.clear();
+                break;
+            }
+        }
     }
     c.insert(path.to_string(), entry.clone());
+    o.push_back(path.to_string());
     Ok(entry)
 }
 
@@ -251,42 +278,55 @@ async fn thumbnail(path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn preview(state: St<'_>, path: String, settings: Settings, with_before: bool, clipping: bool) -> Result<PreviewResult, String> {
+async fn preview(state: St<'_>, path: String, settings: Settings, with_before: bool, clipping: bool, draft: Option<bool>) -> Result<PreviewResult, String> {
     let st = Arc::clone(&state);
     blocking(move || {
+        // the full-resolution zoom copy is big (hundreds of MB): let it go once another photo is shown
+        {
+            let mut f = st.full.lock().unwrap();
+            if f.as_ref().is_some_and(|(p, _, _)| *p != path) {
+                *f = None;
+            }
+        }
         let e = cached(&st, &path)?;
         let grade = grade_core::grade_with(&e.analysis, &settings).map_err(|e| e.to_string())?;
-        let (base, retouch) = e.base(&settings.retouch)?;
         let cr = settings.crop;
         let turned = cr.rot90 % 4 != 0 || cr.flip_h;
-        let lensed = e.lensed(base.as_deref().unwrap_or(&e.photo), &settings.lens);
-        let lensed = if settings.spots.is_empty() { lensed } else { grade_core::spots::apply_whole(&lensed, &settings.spots) };
-        let after = grade.apply(&lensed);
+        // quick render while dragging: half size, no scopes. (Retouch and AI masks are made
+        // for the full preview, so those always render in full.)
+        let draft = draft.unwrap_or(false) && !settings.retouch.active() && !masks::active(&settings.masks);
+        let (base, retouch) = if draft { (None, None) } else { e.base(&settings.retouch)? };
+        let src: &Photo = if draft { e.small() } else { base.as_deref().unwrap_or(&e.photo) };
+        let lensed = e.lensed(src, &settings.lens);
+        let after = if settings.spots.is_empty() { grade.apply(&lensed) } else { grade.apply(&grade_core::spots::apply_whole(&lensed, &settings.spots)) };
         drop(lensed);
-        let seg = if masks::active(&settings.masks) { e.segments(&settings.masks, &settings.lens)? } else { None };
-        let after = masks::apply(&after, &settings.masks, seg.as_deref(), &masks::View::whole(&after));
+        let seg = if !draft && masks::active(&settings.masks) { e.segments(&settings.masks, &settings.lens)? } else { None };
+        let after = if draft { after } else { masks::apply(&after, &settings.masks, seg.as_deref(), &masks::View::whole(&after)) };
         // detail at preview scale (sharpening only shows at 100% zoom, like Lightroom)
-        let k = e.photo.width.max(e.photo.height) as f32 / e.full_dims.0.max(e.full_dims.1).max(1) as f32;
+        let k = after.width.max(after.height) as f32 / e.full_dims.0.max(e.full_dims.1).max(1) as f32;
         let after = grade_core::detail::apply(&after, &settings.detail, k);
         // Quarter turns are applied here; straighten + crop are shown by the viewer.
         let after = geometry::turn(&after, cr.rot90, cr.flip_h);
         let frame = grade_core::detail::Frame::of_crop(&cr, after.width as f32, after.height as f32);
         let after = grade_core::detail::finish_frame(&after, &settings.detail, &frame, k);
-        let overlay = if clipping { Some(png_url(&scopes::clipping_overlay(&after))?) } else { None };
+        let overlay = if clipping && !draft { Some(png_url(&scopes::clipping_overlay(&after))?) } else { None };
         let (fw, fh) = if cr.rot90 % 2 == 1 { (e.full_dims.1, e.full_dims.0) } else { e.full_dims };
+        // report the full preview size even for a draft, so the viewer's layout doesn't move
+        let (pw, ph) = if cr.rot90 % 2 == 1 { (e.photo.height, e.photo.width) } else { (e.photo.width, e.photo.height) };
         Ok(PreviewResult {
             full_width: fw,
             full_height: fh,
             before: if !with_before { None } else if turned { Some(jpeg_url(&geometry::turn(&e.photo, cr.rot90, cr.flip_h), 88)?) } else { Some(e.before_url.clone()) },
-            after: jpeg_url(&after, 88)?,
+            after: jpeg_url(&after, if draft { 80 } else { 88 })?,
             overlay,
-            width: after.width,
-            height: after.height,
-            report: report::compare(&e.before_measure, &report::measure(&after)),
+            width: pw,
+            height: ph,
+            report: if draft { Vec::new() } else { report::compare(&e.before_measure, &report::measure(&after)) },
             auto_adjust: if settings.auto { grade_core::auto_sliders(&e.analysis.params) } else { Adjust::default() },
             scopes_before: e.before_scopes.clone(),
-            scopes_after: scopes::compute(&after),
+            scopes_after: if draft { e.before_scopes.clone() } else { scopes::compute(&after) },
             retouch,
+            draft,
         })
     })
     .await

@@ -473,3 +473,7 @@ button.quiet { background: none; }
 .wm-pos { display: grid; grid-template-columns: repeat(3, 18px); gap: 3px; margin: 6px 0; }
 .wm-pos button { width: 18px; height: 14px; border: 1px solid #555; background: none; border-radius: 2px; padding: 0; cursor: pointer; }
 .wm-pos button.on { background: var(--accent); border-color: var(--accent); }
+
+/* placed by the camera's clock, not by sound */
+.c-clock { color: #9fb6d6; border-color: #9fb6d6; }
+.tl-clip.c-clock { border-style: dashed; }

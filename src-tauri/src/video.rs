@@ -161,7 +161,7 @@ pub async fn sync_render(app: AppHandle, state: VSt<'_>, matches: Vec<Match>, ou
 #[tauri::command]
 pub async fn sync_timeline(report: SyncReport, dest: String) -> Result<String, String> {
     blocking(move || {
-        std::fs::write(&dest, export::timeline_xml(&report.matches, &report.references)).map_err(|e| e.to_string())?;
+        std::fs::write(&dest, export::timeline_xml_at(&report.matches, &report.references, Some(&report.positions))).map_err(|e| e.to_string())?;
         Ok(dest)
     })
     .await

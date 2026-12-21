@@ -728,10 +728,15 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
   // ---------- live preview
   // One render at a time, always of the latest settings: while one is being made, slider
   // moves just update what the next one will be (no pile-up of stale renders).
-  const reqId = useRef(0);
+  // While a slider moves, quick half-size renders keep the colours following the hand; a
+  // full render (with scopes and report) follows as soon as it stops, like Lightroom.
+  const seq = useRef(0);
+  const shownSeq = useRef(0);
   const inflight = useRef(false);
   const prefetchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const fullTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const queued = useRef<null | (() => void)>(null);
+  const lastPath = useRef<string | null>(null);
   const settingsKey = JSON.stringify({ ...settings, crop: { r: settings.crop.rot90, f: settings.crop.flip_h } });
   useEffect(() => {
     if (!current) {
@@ -739,20 +744,35 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
       return;
     }
     const path = current.path;
+    const pathChanged = lastPath.current !== path;
+    lastPath.current = path;
     setBeforeUrl(beforeCache.current[path] ?? null);
-    const id = ++reqId.current;
     setLoading(true);
-    const run = () => {
+    const s = eff(settings);
+    const mk = (draft: boolean) => () => {
+      const my = ++seq.current;
       inflight.current = true;
-      invoke<Preview & { before?: string | null }>("preview", { path, settings: eff(settings), withBefore: !beforeCache.current[path], clipping })
+      invoke<Preview & { before?: string | null; draft?: boolean }>("preview", { path, settings: s, withBefore: !beforeCache.current[path], clipping, draft })
         .then((p) => {
-          if (p.before) beforeCache.current[path] = p.before;
-          if (id === reqId.current) {
-            setBeforeUrl(beforeCache.current[path] ?? null);
-            setPreview({ ...p, path });
-            setError(null);
-            // get the neighbours ready in the background, like Lightroom
-            // (after a pause, so it doesn't slow down slider moves)
+          if (p.before) {
+            beforeCache.current[path] = p.before;
+            // keep only the most recent "before" pictures (each is a few hundred KB)
+            const keys = Object.keys(beforeCache.current);
+            if (keys.length > 12) delete beforeCache.current[keys[0]];
+          }
+          if (my <= shownSeq.current || lastPath.current !== path) return;
+          shownSeq.current = my;
+          setBeforeUrl(beforeCache.current[path] ?? null);
+          setPreview((prev) =>
+            p.draft && prev && prev.path === path
+              ? { ...p, path, report: prev.report, scopes_after: prev.scopes_after, overlay: prev.overlay, retouch: prev.retouch }
+              : { ...p, path },
+          );
+          setError(null);
+          if (!p.draft) {
+            setLoading(false);
+            // get the neighbours ready in the background (after a pause, so it doesn't slow
+            // down slider moves)
             if (prefetchTimer.current) clearTimeout(prefetchTimer.current);
             prefetchTimer.current = setTimeout(() => {
               const i = photos.findIndex((x) => x.path === path);
@@ -762,21 +782,27 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
           }
         })
         .catch((e) => {
-          if (id === reqId.current) setError(String(e));
+          if (lastPath.current === path) {
+            setError(String(e));
+            setLoading(false);
+          }
         })
         .finally(() => {
-          if (id === reqId.current) setLoading(false);
           inflight.current = false;
           const next = queued.current;
           queued.current = null;
           next?.();
         });
     };
+    const go = (fn: () => void) => {
+      if (inflight.current) queued.current = fn;
+      else fn();
+    };
     if (prefetchTimer.current) clearTimeout(prefetchTimer.current);
-    const t = setTimeout(() => {
-      if (inflight.current) queued.current = run;
-      else run();
-    }, 16);
+    if (fullTimer.current) clearTimeout(fullTimer.current);
+    // a new photo renders in full straight away; an edit renders quick, then in full
+    const t = setTimeout(() => go(mk(!pathChanged)), pathChanged ? 0 : 16);
+    if (!pathChanged) fullTimer.current = setTimeout(() => go(mk(false)), 260);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [current?.path, settingsKey, clipping, rModel?.ready]);
@@ -789,7 +815,7 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
       invoke<{ id: string; image: string }[]>("look_thumbs", { path: current.path, settings })
         .then((list) => !cancelled && setLookThumbs(Object.fromEntries(list.map((l) => [l.id, l.image]))))
         .catch(() => {});
-    }, 450);
+    }, 1500); // well after slider moves stop, so the look previews don't compete with the photo
     return () => {
       cancelled = true;
       clearTimeout(t);

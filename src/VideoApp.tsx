@@ -13,7 +13,7 @@ type MediaInfo = {
   fps_num: number; fps_den: number; audio_channels: number; sample_rate: number; timecode: string | null; start_epoch?: number | null;
 };
 type Item = { path: string; kind: "video" | "audio"; info?: MediaInfo | null; error?: string | null };
-type Confidence = "high" | "medium" | "low" | "none";
+type Confidence = "high" | "medium" | "low" | "clock" | "none";
 type Match = {
   clip: string; reference: string | null; offset: number; drift_ppm: number; score: number;
   confidence: Confidence; overlap: number; clip_info: MediaInfo; envelope: number[];
@@ -47,12 +47,14 @@ const CONF_TEXT: Record<Confidence, string> = {
   high: "Synced",
   medium: "Synced – check it",
   low: "Unsure – check it",
+  clock: "Placed by camera time",
   none: "No match",
 };
 const CONF_TIP: Record<Confidence, string> = {
   high: "The sound lines up clearly in one place. Accurate to a fraction of a frame.",
   medium: "Found a match, but the sound is noisy or a similar sound happens more than once. Play it back once to confirm.",
   low: "Weak match. Check it before you rely on it.",
+  clock: "No shared sound with the other recordings, so it was put where this camera's own clock says it was recorded (close, not exact). Nudge it if needed.",
   none: "This clip's sound wasn't found in the recording. It may have been recorded at a different time, or have no usable sound.",
 };
 

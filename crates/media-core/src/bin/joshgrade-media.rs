@@ -63,7 +63,7 @@ fn main() {
                 }
             }
             if let Some(x) = flag("--xml") {
-                std::fs::write(&x, export::timeline_xml(&rep.matches, &rep.references)).unwrap();
+                std::fs::write(&x, export::timeline_xml_at(&rep.matches, &rep.references, Some(&rep.positions))).unwrap();
                 println!("wrote {x}");
             }
         }

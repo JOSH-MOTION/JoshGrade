@@ -200,9 +200,18 @@ pub fn reference_layout(matches: &[Match], references: &[crate::sync::Reference]
 /// and every matched clip. Cameras go on V1, V2… (overlapping clips get their own track),
 /// camera sound on matching audio tracks, and the recorder files on the tracks below them.
 pub fn timeline_xml(matches: &[Match], references: &[crate::sync::Reference]) -> String {
+    timeline_xml_at(matches, references, None)
+}
+
+/// As [`timeline_xml`], with the references' places on the timeline from the sync (so
+/// recorder files joined through the cameras keep their exact distance).
+pub fn timeline_xml_at(matches: &[Match], references: &[crate::sync::Reference], positions: Option<&[f64]>) -> String {
     let mut x = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE xmeml>\n<xmeml version=\"4\">\n<project><name>JoshGrade Sync</name><children>\n");
     let mut defined = std::collections::HashSet::new();
-    let ref_pos = reference_layout(matches, references);
+    let ref_pos = match positions {
+        Some(p) if p.len() == references.len() => p.to_vec(),
+        _ => reference_layout(matches, references),
+    };
     let ref_of = |p: &str| references.iter().position(|r| r.path == p);
 
     // Clips that go on the picture/camera-sound tracks, with their timeline start in seconds.
