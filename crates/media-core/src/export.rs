@@ -251,7 +251,7 @@ pub fn timeline_xml_at(matches: &[Match], references: &[crate::sync::Reference],
     }
 
     // Sequence settings come from the first camera clip.
-    let first = items.iter().map(|i| &i.0.clip_info).find(|c| c.has_video).or(items.first().map(|i| &i.0.clip_info)).unwrap_or(&references[0].info);
+    let first = items.iter().map(|i| &i.0.clip_info).find(|c| c.has_video).or(items.first().map(|i| &i.0.clip_info)).unwrap_or_else(|| &references[0].info);
     let (tb, ntsc) = timebase(first);
     let fps = if first.fps() > 0.0 { first.fps() } else { tb as f64 };
     let t0 = items.iter().map(|i| i.1).chain(recs.iter().map(|&r| ref_pos[r])).fold(f64::INFINITY, f64::min).min(0.0);

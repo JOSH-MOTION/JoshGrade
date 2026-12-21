@@ -466,6 +466,8 @@ struct Link {
     /// Average waveform lock of the good windows.
     sharp: f32,
     overlap: f64,
+    /// Backed up by other faint links between the same two cameras that their clocks agree with.
+    boost: bool,
 }
 
 impl Link {
@@ -480,7 +482,7 @@ impl Link {
     /// (Measured on simulated shoots with ground truth: unrelated sound never reaches 7 once
     /// two windows have to agree; real matches across a room mostly sit at 7–15.)
     fn solid(&self) -> bool {
-        self.good >= 2 && self.frac() >= 0.4 && self.sharp >= 7.0
+        self.boost || self.good >= 2 && self.frac() >= 0.4 && self.sharp >= 7.0
     }
     /// Only one short window to go on (a few seconds of overlap): needs a very clear lock.
     fn single(&self) -> bool {
@@ -577,7 +579,7 @@ fn verify(fa: &Fingerprint, fb: &Fingerprint, floors: (f32, f32), a: usize, b: u
     if good == 0 {
         return None;
     }
-    Some(Link { a, b, offset, slope, good, checked: curves.len(), sharp, overlap: span })
+    Some(Link { a, b, offset, slope, good, checked: curves.len(), sharp, overlap: span, boost: false })
 }
 
 /// Which device made a recording (its clock is shared by all its files).
@@ -945,6 +947,45 @@ pub fn sync(tools: &Tools, clips: &[PathBuf], references: &[PathBuf], cancel: &A
         links.retain(|l| dev[l.a] != dev[l.b]);
     }
 
+    // Faint links (an echoey room, a far camera) back each other up when the two cameras'
+    // clocks agree: each says "camera B's clock is X s ahead of camera A's", and chance matches
+    // would say random things. Three or more faint links that agree are trusted.
+    {
+        let mut groups: std::collections::HashMap<(String, String), Vec<(f64, usize)>> = Default::default();
+        for (k, l) in links.iter().enumerate() {
+            if l.solid() || l.good < 2 || l.sharp < 5.0 {
+                continue;
+            }
+            let (Some(ea), Some(eb)) = (fps[l.a].and_then(|f| f.info.start_epoch), fps[l.b].and_then(|f| f.info.start_epoch)) else { continue };
+            groups.entry((dev[l.a].clone(), dev[l.b].clone())).or_default().push(((eb - ea) - l.offset, k));
+        }
+        let mut boost: Vec<usize> = Vec::new();
+        for (_, v) in groups {
+            for &(x, _) in &v {
+                let near: Vec<usize> = v.iter().filter(|(y, _)| (y - x).abs() <= 2.0).map(|&(_, k)| k).collect();
+                // different clips, not one pair seen twice
+                let mut clips: Vec<usize> = near.iter().flat_map(|&k| [links[k].a, links[k].b]).collect();
+                clips.sort();
+                clips.dedup();
+                if near.len() >= 3 && clips.len() >= 4 {
+                    boost.extend(near);
+                }
+            }
+        }
+        boost.sort();
+        boost.dedup();
+        for k in boost {
+            // look wider around a faint link: the real lock may be a little way off
+            let l = links[k].clone();
+            if let Some(mut w) = verify(fps[l.a].unwrap(), fps[l.b].unwrap(), (floors[l.a], floors[l.b]), l.a, l.b, l.offset, 0.6) {
+                if w.good >= 2 && w.sharp >= 5.0 {
+                    w.boost = true;
+                    links[k] = w;
+                }
+            }
+        }
+    }
+
     // 3. Build the timelines, strongest link first.
     let mut g = Graph {
         seq: all.iter().map(|p| seq_num(p)).collect(),
@@ -1049,7 +1090,7 @@ pub fn sync(tools: &Tools, clips: &[PathBuf], references: &[PathBuf], cancel: &A
                     let good: usize = agree.iter().map(|l| l.good).sum();
                     let checked: usize = ls.iter().map(|l| l.checked).sum();
                     let sharp = agree.iter().map(|l| l.sharp * l.good as f32).sum::<f32>() / good.max(1) as f32;
-                    let merged = Link { a: best.a, b: u, offset: best.offset, slope: best.slope, good, checked, sharp, overlap: agree.iter().map(|l| l.overlap).sum() };
+                    let merged = Link { a: best.a, b: u, offset: best.offset, slope: best.slope, good, checked, sharp, overlap: agree.iter().map(|l| l.overlap).sum(), boost: false };
                     if merged.solid() && g.offer(&merged, false) {
                         for l in agree.iter().skip(1) {
                             g.used.push((*l).clone());
@@ -1147,6 +1188,11 @@ pub fn sync(tools: &Tools, clips: &[PathBuf], references: &[PathBuf], cancel: &A
             }
         }
     }
+    if std::env::var_os("JOSHGRADE_DEBUG").is_some() {
+        for l in &g.used {
+            eprintln!("  [used] {} <- {} off {:+.3} good {}/{} sharp {:.1} boost {}", ffmpeg::file_name(&all[l.a]), ffmpeg::file_name(&all[l.b]), l.offset, l.good, l.checked, l.sharp, l.boost);
+        }
+    }
     g.refine();
 
     // 6. Clock drift per device from the long links (b's clock against a's).
@@ -1208,7 +1254,8 @@ pub fn sync(tools: &Tools, clips: &[PathBuf], references: &[PathBuf], cancel: &A
         let anchor: Vec<usize> = if !recs.is_empty() {
             recs
         } else if mem.len() >= 2 {
-            let root = *mem.iter().max_by(|&&x, &&y| g.dur[x].partial_cmp(&g.dur[y]).unwrap()).unwrap();
+            // the anchor must be lined up by sound, never a clip placed by its camera's clock
+            let root = *mem.iter().filter(|&&i| !by_clock[i]).max_by(|&&x, &&y| g.dur[x].partial_cmp(&g.dur[y]).unwrap()).unwrap_or(&mem[0]);
             refs_out.push(root);
             vec![root]
         } else {
