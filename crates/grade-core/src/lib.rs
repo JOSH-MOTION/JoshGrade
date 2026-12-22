@@ -14,6 +14,7 @@ pub mod decode;
 pub mod detail;
 pub mod encode;
 pub mod geometry;
+pub mod info;
 pub mod grade;
 pub mod learn;
 pub mod looks;

@@ -21,7 +21,14 @@ pub struct CameraLook {
     curve: Vec<f32>,
     /// Colour matrix applied after the curve.
     m: [[f32; 3]; 3],
+    /// Local brightening the camera did on top of its curve (Canon Auto Lighting Optimizer,
+    /// Nikon Active D-Lighting, lens shading correction): a smooth gain on the curve's input,
+    /// GW×GH cells over the frame. Empty = none.
+    gain: Vec<f32>,
 }
+
+const GW: usize = 16;
+const GH: usize = 12;
 
 impl CameraLook {
     /// A typical camera rendering (gentle S-curve, a little more colour).
@@ -41,7 +48,7 @@ impl CameraLook {
             .collect();
         let s = 1.18; // saturation
         let (a, b) = ((1.0 + 2.0 * s) / 3.0, (1.0 - s) / 3.0);
-        CameraLook { curve, m: [[a, b, b], [b, a, b], [b, b, a]] }
+        CameraLook { curve, m: [[a, b, b], [b, a, b], [b, b, a]], gain: Vec::new() }
     }
 
     fn curve_at(&self, x: f32) -> f32 {
@@ -53,19 +60,47 @@ impl CameraLook {
 
     #[inline]
     fn map(&self, p: [f32; 3]) -> [f32; 3] {
+        self.map_g(p, 1.0)
+    }
+
+    /// `g` scales the brightness going into the curve (the local gain).
+    #[inline]
+    fn map_g(&self, p: [f32; 3], g: f32) -> [f32; 3] {
         let y = luma(p).max(0.0);
-        let k = if y > 1e-5 { self.curve_at(y) / y } else { 1.0 };
+        let k = if y > 1e-5 { self.curve_at(y * g) / y } else { g };
         let q = p.map(|v| v.max(0.0) * k);
         let m = &self.m;
         [0, 1, 2].map(|r| (m[r][0] * q[0] + m[r][1] * q[1] + m[r][2] * q[2]).clamp(0.0, 1.0))
     }
 
-    /// Apply to an interleaved RGB display-encoded buffer, in place.
-    pub fn apply(&self, flat: &mut [f32]) {
-        flat.par_chunks_mut(3).for_each(|c| {
-            let o = self.map([c[0], c[1], c[2]]);
-            c.copy_from_slice(&o);
+    /// Apply to an interleaved RGB display-encoded buffer (w×h), in place.
+    pub fn apply(&self, flat: &mut [f32], w: usize, h: usize) {
+        if self.gain.is_empty() || w == 0 || h == 0 {
+            flat.par_chunks_mut(3).for_each(|c| {
+                let o = self.map([c[0], c[1], c[2]]);
+                c.copy_from_slice(&o);
+            });
+            return;
+        }
+        flat.par_chunks_mut(w * 3).enumerate().for_each(|(y, row)| {
+            let fy = (y as f32 + 0.5) / h as f32;
+            for (x, c) in row.chunks_mut(3).enumerate() {
+                let g = self.gain_at((x as f32 + 0.5) / w as f32, fy);
+                let o = self.map_g([c[0], c[1], c[2]], g);
+                c.copy_from_slice(&o);
+            }
         });
+    }
+
+    /// Smooth (bilinear) gain at a point given as fractions of the frame.
+    fn gain_at(&self, fx: f32, fy: f32) -> f32 {
+        let gx = (fx * GW as f32 - 0.5).clamp(0.0, (GW - 1) as f32);
+        let gy = (fy * GH as f32 - 0.5).clamp(0.0, (GH - 1) as f32);
+        let (x0, y0) = (gx as usize, gy as usize);
+        let (x1, y1) = ((x0 + 1).min(GW - 1), (y0 + 1).min(GH - 1));
+        let (tx, ty) = (gx - x0 as f32, gy - y0 as f32);
+        let g = |x: usize, y: usize| self.gain[y * GW + x];
+        (g(x0, y0) * (1.0 - tx) + g(x1, y0) * tx) * (1.0 - ty) + (g(x0, y1) * (1.0 - tx) + g(x1, y1) * tx) * ty
     }
 }
 
@@ -171,7 +206,7 @@ pub fn fit(flat: &[f32], w: usize, h: usize, preview: &DynamicImage) -> Option<C
     for i in 1..N {
         curve[i] = (c2[i - 1] + 2.0 * c2[i] + c2[i + 1]) / 4.0;
     }
-    let mut look = CameraLook { curve, m: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] };
+    let mut look = CameraLook { curve, m: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], gain: Vec::new() };
 
     // 2. colour: least-squares 3×3 matrix from curve-mapped RAW to the camera's colours
     let mut ata = [[0f64; 3]; 3];
@@ -203,16 +238,110 @@ pub fn fit(flat: &[f32], w: usize, h: usize, preview: &DynamicImage) -> Option<C
     }
     look.m = m;
 
-    // 3. sanity: it must actually reproduce the camera picture
-    let mut err = 0.0;
-    let mut n = 0.0;
-    for (r, j) in raw.iter().zip(&jpg) {
-        let q = look.map(*r);
-        err += (0..3).map(|c| (q[c] - j[c]).abs()).sum::<f32>() / 3.0;
-        n += 1.0;
-    }
-    if err / n > 0.06 {
+    // 3. local brightening: in each cell, the input gain that makes our brightness match the
+    //    camera's (median over the cell's unclipped pixels)
+    let err_of = |look: &CameraLook| -> f32 {
+        let mut err = 0.0;
+        for (i, (r, j)) in raw.iter().zip(&jpg).enumerate() {
+            let g = if look.gain.is_empty() { 1.0 } else { look.gain_at(((i % sw) as f32 + 0.5) / sw as f32, ((i / sw) as f32 + 0.5) / sh as f32) };
+            let q = look.map_g(*r, g);
+            err += (0..3).map(|c| (q[c] - j[c]).abs()).sum::<f32>() / 3.0;
+        }
+        err / raw.len() as f32
+    };
+    let base_err = err_of(&look);
+    if base_err > 0.06 {
         return None;
     }
-    Some(look)
+    let mut grid = vec![f32::NAN; GW * GH];
+    for cy in 0..GH {
+        for cx in 0..GW {
+            let mut pix: Vec<(f32, f32)> = Vec::new(); // (our luma at gain 1 input, camera luma)
+            let (x0, x1) = (cx * sw / GW, (cx + 1) * sw / GW);
+            let (y0, y1) = (cy * sh / GH, (cy + 1) * sh / GH);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let (r, j) = (raw[y * sw + x], jpg[y * sw + x]);
+                    let mx = j.iter().cloned().fold(0.0, f32::max);
+                    if mx < 0.97 && mx > 0.04 && luma(r) > 0.01 {
+                        pix.push((luma(r), luma(j)));
+                    }
+                }
+            }
+            if pix.len() < 20 {
+                continue;
+            }
+            let target = {
+                let mut v: Vec<f32> = pix.iter().map(|p| p.1).collect();
+                let k = v.len() / 2;
+                *v.select_nth_unstable_by(k, |a, b| a.partial_cmp(b).unwrap()).1
+            };
+            // bisect the gain (in stops) so the cell's median output matches
+            let med_out = |g: f32| -> f32 {
+                let mut v: Vec<f32> = pix.iter().map(|p| look.curve_at(p.0 * g)).collect();
+                let k = v.len() / 2;
+                *v.select_nth_unstable_by(k, |a, b| a.partial_cmp(b).unwrap()).1
+            };
+            let (mut lo, mut hi) = (-1.0f32, 1.0f32);
+            for _ in 0..18 {
+                let mid = (lo + hi) / 2.0;
+                if med_out(2f32.powf(mid)) < target {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            grid[cy * GW + cx] = (lo + hi) / 2.0; // stops
+        }
+    }
+    // fill cells with no data from their neighbours, then smooth (the camera's gain is smooth)
+    for _ in 0..GW + GH {
+        let g2 = grid.clone();
+        for i in 0..GW * GH {
+            if g2[i].is_nan() {
+                let (x, y) = ((i % GW) as i64, (i / GW) as i64);
+                let mut acc = (0.0, 0.0);
+                for (dx, dy) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
+                    let (nx, ny) = (x + dx, y + dy);
+                    if nx >= 0 && ny >= 0 && nx < GW as i64 && ny < GH as i64 {
+                        let v = g2[(ny as usize) * GW + nx as usize];
+                        if !v.is_nan() {
+                            acc.0 += v;
+                            acc.1 += 1.0;
+                        }
+                    }
+                }
+                if acc.1 > 0.0 {
+                    grid[i] = acc.0 / acc.1;
+                }
+            }
+        }
+    }
+    if grid.iter().any(|v| v.is_nan()) {
+        return Some(look);
+    }
+    for _ in 0..2 {
+        let g2 = grid.clone();
+        for i in 0..GW * GH {
+            let (x, y) = (i % GW, i / GW);
+            let mut acc = (2.0 * g2[i], 2.0);
+            for (dx, dy) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1)] {
+                let (nx, ny) = (x as i64 + dx, y as i64 + dy);
+                if nx >= 0 && ny >= 0 && nx < GW as i64 && ny < GH as i64 {
+                    acc.0 += g2[ny as usize * GW + nx as usize];
+                    acc.1 += 1.0;
+                }
+            }
+            grid[i] = acc.0 / acc.1;
+        }
+    }
+    // the curve already holds the camera's average brightness: keep only the local part
+    let mean = grid.iter().sum::<f32>() / grid.len() as f32;
+    let with_gain = CameraLook { gain: grid.iter().map(|s| 2f32.powf((s - mean).clamp(-0.8, 0.8))).collect(), ..look.clone() };
+    // keep it only if it really brings us closer to the camera
+    if err_of(&with_gain) < base_err * 0.97 {
+        Some(with_gain)
+    } else {
+        Some(look)
+    }
 }

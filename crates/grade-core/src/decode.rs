@@ -261,8 +261,16 @@ fn load_raw_scaled(path: &Path, max_dim: Option<u32>) -> Result<(DynamicImage, O
                 .flatten()
                 .or_else(|| decoder.thumbnail_image(&src, &params).ok().flatten())
         })();
-        let m = preview.and_then(|p| crate::camera::fit(&flat, w, h, &p)).unwrap_or_else(crate::camera::CameraLook::standard);
-        m.apply(&mut flat);
+        let dbg = std::env::var_os("JOSHGRADE_DEBUG").is_some();
+        if dbg {
+            eprintln!("  camera look: preview {:?}", preview.as_ref().map(|p| (p.width(), p.height())));
+        }
+        let fitted = preview.and_then(|p| crate::camera::fit(&flat, w, h, &p));
+        if dbg {
+            eprintln!("  camera look fitted: {}", fitted.is_some());
+        }
+        let m = fitted.unwrap_or_else(crate::camera::CameraLook::standard);
+        m.apply(&mut flat, w, h);
     }
     let buf = Rgb32FImage::from_raw(w as u32, h as u32, flat)
         .ok_or_else(|| Error::Raw("RAW buffer size mismatch".into()))?;

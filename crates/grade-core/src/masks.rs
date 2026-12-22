@@ -98,9 +98,9 @@ pub fn active(masks: &[Mask]) -> bool {
 // ------------------------------------------------------------------ AI segmentation
 
 pub const SUBJECT_FILE: &str = "subject_modnet.onnx";
-pub const SUBJECT_URL: &str = "https://huggingface.co/Xenova/modnet/resolve/main/onnx/model.onnx";
+pub const SUBJECT_URL: &str = "https://huggingface.co/Xenova/modnet/resolve/fa2fa546052fba4c08921230a26cc69a333fca12/onnx/model.onnx";
 pub const SKY_FILE: &str = "scene_segformer_b0.onnx";
-pub const SKY_URL: &str = "https://huggingface.co/Xenova/segformer-b0-finetuned-ade-512-512/resolve/main/onnx/model.onnx";
+pub const SKY_URL: &str = "https://huggingface.co/Xenova/segformer-b0-finetuned-ade-512-512/resolve/d3e5499fa8701ff0453ca940a8dfeae39b2f1504/onnx/model.onnx";
 
 /// Where the person and the sky are (probabilities on a small grid).
 #[derive(Clone)]

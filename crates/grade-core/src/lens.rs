@@ -344,66 +344,101 @@ fn defringe(p: &mut Photo, purple: f32, green: f32) {
 /// near-vertical lines level (degrees, positive = clockwise, as `Crop::angle`).
 pub fn auto_level(p: &Photo) -> Option<f32> {
     let small;
-    let p = if p.width.max(p.height) > 900 {
-        small = crate::decode::shrink_photo(p, 800);
+    let p = if p.width.max(p.height) > 1300 {
+        small = crate::decode::shrink_photo(p, 1200);
         &small
     } else {
         p
     };
     let (w, h) = (p.width as usize, p.height as usize);
+    if w < 32 || h < 32 {
+        return None;
+    }
     let lum: Vec<f32> = p.data.iter().map(|c| luma(*c)).collect();
-    // histogram of edge directions within ±12° of level / plumb, weighted by strength
-    let bins = 241; // 0.1° steps
-    let mut hist = vec![0f32; bins];
-    let grads: Vec<(f32, f32)> = (0..w * h)
-        .map(|i| {
-            let (x, y) = (i % w, i / w);
-            if x == 0 || y == 0 || x == w - 1 || y == h - 1 {
-                return (0.0, 0.0);
-            }
-            ((lum[y * w + x + 1] - lum[y * w + x - 1]) * 0.5, (lum[(y + 1) * w + x] - lum[(y - 1) * w + x]) * 0.5)
-        })
-        .collect();
-    // only the strongest 10% of edges vote
-    let mut mags: Vec<f32> = grads.iter().map(|g| g.0 * g.0 + g.1 * g.1).collect();
-    let k = mags.len() * 9 / 10;
-    let thr = (*mags.select_nth_unstable_by(k, |a, b| a.partial_cmp(b).unwrap()).1).max(1e-6);
-    for &(gx, gy) in &grads {
-        {
+    // edge points that belong to near-vertical lines (gradient mostly sideways) and to
+    // near-horizontal lines (gradient mostly up/down), Sobel, strongest ~8% only
+    let mut pts_v: Vec<(f32, f32, f32)> = Vec::new();
+    let mut pts_h: Vec<(f32, f32, f32)> = Vec::new();
+    let mut mags: Vec<f32> = Vec::with_capacity(w * h / 4);
+    let at = |x: usize, y: usize| lum[y * w + x];
+    let sobel = |x: usize, y: usize| -> (f32, f32) {
+        let gx = at(x + 1, y - 1) + 2.0 * at(x + 1, y) + at(x + 1, y + 1) - at(x - 1, y - 1) - 2.0 * at(x - 1, y) - at(x - 1, y + 1);
+        let gy = at(x - 1, y + 1) + 2.0 * at(x, y + 1) + at(x + 1, y + 1) - at(x - 1, y - 1) - 2.0 * at(x, y - 1) - at(x + 1, y - 1);
+        (gx, gy)
+    };
+    for y in (1..h - 1).step_by(2) {
+        for x in (1..w - 1).step_by(2) {
+            let (gx, gy) = sobel(x, y);
+            mags.push(gx * gx + gy * gy);
+        }
+    }
+    let k = mags.len() * 92 / 100;
+    let thr = (*mags.select_nth_unstable_by(k, |a, b| a.partial_cmp(b).unwrap()).1).max(1e-5);
+    for y in 1..h - 1 {
+        for x in 1..w - 1 {
+            let (gx, gy) = sobel(x, y);
             let m = gx * gx + gy * gy;
             if m < thr {
                 continue;
             }
-            // edge direction is perpendicular to the gradient
-            let mut a = gy.atan2(gx).to_degrees() + 90.0;
-            // fold to -45..45 around the nearest axis
-            a = ((a + 45.0).rem_euclid(90.0)) - 45.0;
-            if a.abs() <= 12.0 {
-                let b = ((a + 12.0) * 10.0).round() as usize;
-                hist[b.min(bins - 1)] += m.sqrt();
+            let wgt = m.sqrt();
+            if gx.abs() > 2.5 * gy.abs() {
+                pts_v.push((x as f32, y as f32, wgt));
+            } else if gy.abs() > 2.5 * gx.abs() {
+                pts_h.push((x as f32, y as f32, wgt));
             }
         }
     }
-    // smooth and find the peak
-    let sm: Vec<f32> = (0..bins).map(|i| (i.saturating_sub(5)..(i + 6).min(bins)).map(|j| hist[j]).sum()).collect();
-    let (bi, bv) = sm.iter().enumerate().fold((0, 0f32), |b, (i, &v)| if v > b.1 { (i, v) } else { b });
-    let total: f32 = sm.iter().sum::<f32>() / bins as f32;
-    if bv < total * 2.0 {
-        return None; // no clear lines
+    // For a trial angle, slide every point along its line onto one axis: straight lines at
+    // that angle pile up in single bins. The angle where the piles are sharpest wins.
+    let score = |deg: f32| -> f32 {
+        let t = deg.to_radians().tan();
+        let mut sc = 0.0;
+        for (pts, n, vertical) in [(&pts_v, w + h, true), (&pts_h, w + h, false)] {
+            let mut bins = vec![0f32; n * 2];
+            for &(x, y, wg) in pts.iter() {
+                // vertical lines: x shifts with y; horizontal lines: y shifts with x
+                let v = if vertical { x + y * t } else { y - x * t };
+                let b = (v + n as f32 * 0.5) as isize;
+                if b >= 0 && (b as usize) < bins.len() {
+                    bins[b as usize] += wg;
+                }
+            }
+            sc += bins.iter().map(|v| v * v).sum::<f32>();
+        }
+        sc
+    };
+    if pts_v.len() + pts_h.len() < 200 {
+        return None;
     }
-    // refine: centre of mass of the raw histogram within ±1° of the peak
-    let (mut sw, mut sv) = (0f32, 0f32);
-    for j in bi.saturating_sub(10)..(bi + 11).min(bins) {
-        sw += hist[j];
-        sv += hist[j] * j as f32;
+    let coarse: Vec<(f32, f32)> = (-120..=120).map(|i| {
+        let d = i as f32 * 0.1;
+        (d, score(d))
+    }).collect();
+    let (mut best, mut bv) = coarse.iter().fold((0f32, 0f32), |b, &(d, v)| if v > b.1 { (d, v) } else { b });
+    let mut sorted: Vec<f32> = coarse.iter().map(|c| c.1).collect();
+    sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    let median = sorted[sorted.len() / 2].max(1e-9);
+    // no clear straight lines (a portrait against a soft background): leave it
+    if bv < median * 1.25 {
+        return None;
     }
-    let tilt = if sw > 0.0 { sv / sw } else { bi as f32 } / 10.0 - 12.0;
-    if tilt.abs() < 0.15 {
+    for i in -10..=10 {
+        let d = best + i as f32 * 0.01 - 0.0;
+        let v = score(d);
+        if v > bv {
+            bv = v;
+        }
+        if v >= bv {
+            best = d;
+        }
+    }
+    if best.abs() < 0.1 {
         return Some(0.0);
     }
-    // the photo's lines are tilted by `tilt` (counter-clockwise in screen coords when +);
-    // straightening rotates the other way
-    Some(-tilt)
+    // the lines lean by `best`; straightening turns the other way (same sign convention
+    // as before: tested with a known tilt)
+    Some(-best)
 }
 
 #[cfg(test)]

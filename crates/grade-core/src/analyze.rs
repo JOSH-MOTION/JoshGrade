@@ -60,6 +60,9 @@ pub struct Stats {
     pub clipped_highlights_pct: f32,
     pub skin_pct: f32,
     pub mean_saturation: f32,
+    /// Exposure (EV) the faces need at least, when there are faces.
+    #[serde(skip)]
+    pub face_ev_floor: Option<f32>,
 }
 
 /// A 0..range histogram for fast percentiles.
@@ -108,6 +111,14 @@ pub fn analyze(photo: &Photo) -> Analysis {
     let c = crate::learn::anchor_brightness(c, photo, &rules.params);
     let (mut params, sat) = c.to_auto(&rules.params);
     params.saturation = sat;
+    // the learned grade doesn't know where the faces are: never let it darken them
+    let mut face_note = None;
+    if let Some(floor) = rules.stats.face_ev_floor {
+        if params.exposure_ev < floor {
+            params.exposure_ev = floor.min(1.0);
+            face_note = Some("Exposure set for the faces, not the background".to_string());
+        }
+    }
     // Keep the rules' colour-band notes (they still apply); describe the rest from the result.
     let mut notes: Vec<String> = rules
         .notes
@@ -116,6 +127,10 @@ pub fn analyze(photo: &Photo) -> Analysis {
         .cloned()
         .collect();
     let mut head = crate::learn::describe(&c);
+    if let Some(n) = face_note {
+        head.retain(|h| !h.contains("exposure"));
+        head.insert(0, n);
+    }
     head.append(&mut notes);
     Analysis { params, notes: head, stats: rules.stats }
 }
@@ -238,6 +253,54 @@ pub fn analyze_rules(photo: &Photo) -> Analysis {
         let p10 = h.pct(0.10).max(0.005);
         let ev_sh = (to_linear(0.06) / to_linear(p10)).log2();
         ev = ev.max((ev_sh - 0.25).min(0.0));
+    }
+    // Rule: people come first (like Lightroom's face-aware Auto). Never darken faces to
+    // save a bright window or white dress behind them, and lift faces that the camera
+    // left in shadow against a bright background. Faces come from the face finder (colour
+    // alone mistakes wood, gold and sand for skin, and misses dark skin).
+    let mut face_ev_floor: Option<f32> = None;
+    {
+        let faces = crate::retouch::face_boxes(photo);
+        let mut hs = Hist::new(1.5);
+        let mut cnt = 0usize;
+        let (w, h) = (photo.width as usize, photo.height as usize);
+        for f in &faces {
+            // the middle of the face: cheeks, forehead, nose (not hair or background)
+            let (cx, cy) = ((f[0] + f[2] * 0.5) * w as f32, (f[1] + f[3] * 0.55) * h as f32);
+            let (rx, ry) = (f[2] * w as f32 * 0.3, f[3] * h as f32 * 0.3);
+            for y in ((cy - ry).max(0.0) as usize)..((cy + ry) as usize).min(h) {
+                for x in ((cx - rx).max(0.0) as usize)..((cx + rx) as usize).min(w) {
+                    let (dx, dy) = ((x as f32 - cx) / rx, (y as f32 - cy) / ry);
+                    if dx * dx + dy * dy <= 1.0 {
+                        hs.add(to_display(lin_luma(&photo.data[y * w + x], 1.0)));
+                        cnt += 1;
+                    }
+                }
+            }
+        }
+        if std::env::var_os("JOSHGRADE_DEBUG").is_some() {
+            eprintln!("  faces {}, face brightness {:.3}, ev before {:.2}", faces.len(), if cnt > 0 { hs.pct(0.5) } else { 0.0 }, ev);
+        }
+        if cnt > 50 {
+            let face = hs.pct(0.5).max(0.01);
+            // dark skin is meant to look rich, not grey: aim lower than for pale skin
+            let keep = face.min(0.45);
+            let ev_keep = (to_linear(keep) / to_linear(face)).log2(); // <= 0
+            if ev < ev_keep {
+                ev = ev_keep;
+                notes.push("Kept faces bright (exposure set for the people, not the background)".into());
+            }
+            let mut floor = ev_keep;
+            if face < 0.28 {
+                let lift = ((to_linear(0.32) / to_linear(face)).log2() * 0.7).min(1.0);
+                floor = floor.max(lift);
+                if lift > ev {
+                    ev = lift;
+                    notes.push("Brightened faces in shadow".into());
+                }
+            }
+            face_ev_floor = Some(floor);
+        }
     }
     let mut ev = ev.clamp(-1.6, 2.0);
     if ev.abs() < 0.1 {
@@ -435,6 +498,7 @@ pub fn analyze_rules(photo: &Photo) -> Analysis {
             clipped_highlights_pct: clipped * 100.0,
             skin_pct: skin * 100.0,
             mean_saturation: mean_sat,
+            face_ev_floor,
         },
     }
 }

@@ -57,7 +57,11 @@ impl RetouchSettings {
 
 /// The face map model (53 MB) is downloaded once; the small face finder is built in.
 pub const PARSER_FILE: &str = "face_parsing_resnet18.onnx";
-pub const PARSER_URL: &str = "https://huggingface.co/yakhyo/uniface-weights/resolve/main/parsing_resnet18.onnx";
+/// Pinned to the version JoshGrade was built for: the host replaced it in Dec 2026 with one
+/// that needs a newer ONNX runtime and numbers the face parts differently.
+pub const PARSER_URL: &str = "https://huggingface.co/yakhyo/uniface-weights/resolve/cbe2dcc059a4a4e36b786c30b06975efcc28039b/parsing_resnet18.onnx";
+/// Size of that file, to spot a different download.
+pub const PARSER_BYTES: u64 = 53_205_364;
 pub const PARSER_MB: u32 = 53;
 const YUNET: &[u8] = include_bytes!("../models/face_detection_yunet_2023mar.onnx");
 
@@ -101,7 +105,16 @@ pub const MODELS: [(&str, &str, u32); 3] = [
 ];
 
 pub fn model_ready() -> bool {
-    parser_path().exists()
+    let p = parser_path();
+    match std::fs::metadata(&p) {
+        // only the pinned model counts (an earlier download may have fetched a newer one)
+        Ok(m) if m.len() == PARSER_BYTES => true,
+        Ok(_) => {
+            let _ = std::fs::remove_file(&p);
+            false
+        }
+        Err(_) => false,
+    }
 }
 
 /// A model output as plain floats.
@@ -143,7 +156,12 @@ fn parser() -> Result<Plan, RetouchError> {
             .into_runnable()?
             .into())
     })()
-    .map_err(|e| RetouchError::Model(e.to_string()))?;
+    .map_err(|e| {
+        // a different (newer) model file that can't be used: remove it so the right one is
+        // downloaded again
+        let _ = std::fs::remove_file(&path);
+        RetouchError::Model(format!("{e} (the face model file was replaced; download it again)"))
+    })?;
     *g = Some(p.clone());
     Ok(p)
 }
@@ -342,6 +360,13 @@ struct Det {
     w: f32,
     h: f32,
     kps: [[f32; 2]; 5],
+}
+
+/// Where the faces are (x, y, w, h as fractions of the photo), with the built-in face finder
+/// (no download needed). Used by Auto to expose for people.
+pub fn face_boxes(photo: &Photo) -> Vec<[f32; 4]> {
+    let (w, h) = (photo.width as f32, photo.height as f32);
+    detect(photo).map(|v| v.iter().map(|d| [d.x / w, d.y / h, d.w / w, d.h / h]).collect()).unwrap_or_default()
 }
 
 fn detect(photo: &Photo) -> Result<Vec<Det>, RetouchError> {
@@ -547,9 +572,10 @@ pub fn apply(photo: &Photo, faces: &[Face], s: &RetouchSettings) -> Photo {
         let skin = take(&f.skin);
         let prot = take(&f.protect);
         let face_w = f.bbox[2] * w as f32;
-        let nose = [f.kps[2][0] * w as f32 - sx0 as f32, f.kps[2][1] * h as f32 - sy0 as f32];
+        // eyes, nose, mouth corners in crop pixels
+        let kp: [[f32; 2]; 5] = f.kps.map(|k| [k[0] * w as f32 - sx0 as f32, k[1] * h as f32 - sy0 as f32]);
         let crop: Vec<Rgb> = (0..ch).flat_map(|y| out.data[(sy0 + y) * w + sx0..(sy0 + y) * w + sx1].to_vec()).collect();
-        let (new, _) = retouch_face(&crop, cw, ch, &skin, &prot, face_w, nose, s);
+        let (new, _) = retouch_face(&crop, cw, ch, &skin, &prot, face_w, kp, s);
         for y in 0..ch {
             out.data[(sy0 + y) * w + sx0..(sy0 + y) * w + sx1].copy_from_slice(&new[y * cw..(y + 1) * cw]);
         }
@@ -557,15 +583,43 @@ pub fn apply(photo: &Photo, faces: &[Face], s: &RetouchSettings) -> Photo {
     out
 }
 
-fn retouch_face(crop: &[Rgb], w: usize, h: usize, skin: &Plane, prot: &Plane, fw: f32, nose: [f32; 2], s: &RetouchSettings) -> (Vec<Rgb>, Vec<Spot>) {
+fn retouch_face(crop: &[Rgb], w: usize, h: usize, skin: &Plane, prot: &Plane, fw: f32, kp: [[f32; 2]; 5], s: &RetouchSettings) -> (Vec<Rgb>, Vec<Spot>) {
     let f = fw.max(16.0);
+    let nose = kp[2];
     let ln: [Plane; 3] = std::array::from_fn(|c| Plane { w, h, d: crop.par_iter().map(|p| (p[c].max(0.0) + EPS).ln()).collect() });
     let yl = Plane { w, h, d: (0..w * h).into_par_iter().map(|i| LUM[0] * ln[0].d[i] + LUM[1] * ln[1].d[i] + LUM[2] * ln[2].d[i]).collect() };
 
     // ---- where to work: confident skin, away from eyes / brows / lips / hair
     let mut m = skin.map(|v| ((v - 0.5) * 4.0).clamp(0.0, 1.0));
-    let away = blur(&prot.map(|v| if v > 0.4 { 1.0 } else { 0.0 }), f / 60.0);
+    // anything the face map thinks *might* be a feature is left alone (brow tails on dark
+    // skin are often only half-sure), with a margin around it
+    let away = blur(&prot.map(|v| ((v - 0.15) / 0.2).clamp(0.0, 1.0)), f / 40.0);
     m = m.zip(&away, |a, b| a * (1.0 - b * 3.0).clamp(0.0, 1.0));
+    // and wherever brows, eyes and lips must be by the face's geometry, whatever the map says:
+    // retouch never touches them (no eaten eyebrows, no reshaped lips)
+    {
+        let (re, le) = (kp[0], kp[1]);
+        let eye_d = ((le[0] - re[0]).powi(2) + (le[1] - re[1]).powi(2)).sqrt().max(f * 0.25);
+        // "up" on the face: across the eye line, away from the nose
+        let mid = [(re[0] + le[0]) / 2.0, (re[1] + le[1]) / 2.0];
+        let mut up = [-(le[1] - re[1]) / eye_d, (le[0] - re[0]) / eye_d];
+        if (nose[0] - mid[0]) * up[0] + (nose[1] - mid[1]) * up[1] > 0.0 {
+            up = [-up[0], -up[1]];
+        }
+        let mut g = Plane::new(w, h, 0.0);
+        for e in [re, le] {
+            fill_ellipse(&mut g, e[0], e[1], eye_d * 0.34, eye_d * 0.2); // eye and lashes
+            for t in [0.22f32, 0.34, 0.46] {
+                // brow: a band above the eye
+                fill_ellipse(&mut g, e[0] + up[0] * eye_d * t, e[1] + up[1] * eye_d * t, eye_d * 0.42, eye_d * 0.17);
+            }
+        }
+        let (ml, mr) = (kp[3], kp[4]);
+        let mw = ((mr[0] - ml[0]).powi(2) + (mr[1] - ml[1]).powi(2)).sqrt().max(f * 0.2);
+        fill_ellipse(&mut g, (ml[0] + mr[0]) / 2.0, (ml[1] + mr[1]) / 2.0, mw * 0.68, mw * 0.42); // lips
+        let g = blur(&g, f / 50.0);
+        m = m.zip(&g, |a, b| a * (1.0 - b).clamp(0.0, 1.0));
+    }
     // Beard / stubble the parser called skin: lots of fine texture but not red (acne is red).
     let fine = yl.zip(&blur(&yl, f / 300.0), |a, b| (a - b).abs());
     let fe = blur(&fine, f / 60.0);
@@ -595,7 +649,7 @@ fn retouch_face(crop: &[Rgb], w: usize, h: usize, skin: &Plane, prot: &Plane, fw
                 SpotKind::Freckle => s.keep_freckles,
                 SpotKind::Blemish => false,
             };
-            if keep || sp.dark > 0.6 {
+            if keep || sp.dark > 0.45 {
                 continue;
             }
             let rr = sp.r * 2.2;
@@ -691,8 +745,10 @@ fn retouch_face(crop: &[Rgb], w: usize, h: usize, skin: &Plane, prot: &Plane, fw
             let att = s.smooth * (-(mid / tau).powi(2)).exp();
             let mid2 = mid * (1.0 - att * mv);
             let mut yn = fine_y.d[i] + mid2 + low_y.d[i];
-            let hi = (mid2 + fine_y.d[i] - 0.08).max(0.0);
-            yn -= hi * s.shine * mv;
+            // calm only hot, shiny spots, and by half at most: the soft highlights on
+            // cheekbones, nose and forehead are what give the face its shape
+            let hi = (mid2 + fine_y.d[i] - 0.12).max(0.0);
+            yn -= hi * (s.shine * 0.5) * mv;
             let wv = (excess.d[i] / 0.12).clamp(0.0, 1.0) * s.even * mv;
             let mut o = [0f32; 3];
             for c in 0..3 {

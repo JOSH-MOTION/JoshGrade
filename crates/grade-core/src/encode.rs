@@ -76,6 +76,9 @@ pub fn save(photo: &Photo, out: &Path, format: OutputFormat, quality: u8, metada
                 if let Ok(b) = copy_jpeg_metadata(src, &bytes) {
                     bytes = b;
                 }
+            } else if let Some(src) = metadata_from {
+                // RAW and other files: keep the camera, lens, ISO, aperture, shutter and date
+                crate::info::write_jpeg(&mut bytes, &crate::info::read(src));
             }
             std::fs::write(out, bytes)?;
         }

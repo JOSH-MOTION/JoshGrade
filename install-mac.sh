@@ -100,16 +100,20 @@ command -v cmake >/dev/null 2>&1 || fail "Couldn't set up cmake. Check your inte
 # 6. Build
 # Face engine for Auto retouch (53 MB, once). The app can also download it later.
 FACE_DIR="$HOME/Library/Application Support/app.joshgrade.desktop/face-models"
+# (a newer face model the host put up in Dec 2026 doesn't work with JoshGrade: replace it)
+if [ -f "$FACE_DIR/face_parsing_resnet18.onnx" ] && [ "$(stat -f%z "$FACE_DIR/face_parsing_resnet18.onnx" 2>/dev/null)" != "53205364" ]; then
+  rm -f "$FACE_DIR/face_parsing_resnet18.onnx"
+fi
 if [ ! -f "$FACE_DIR/face_parsing_resnet18.onnx" ]; then
   echo "Getting the face engine for Auto retouch (53 MB)..."
   mkdir -p "$FACE_DIR"
-  curl -fsSL "https://huggingface.co/yakhyo/uniface-weights/resolve/main/parsing_resnet18.onnx" -o "$FACE_DIR/face_parsing.part" \
+  curl -fsSL "https://huggingface.co/yakhyo/uniface-weights/resolve/cbe2dcc059a4a4e36b786c30b06975efcc28039b/parsing_resnet18.onnx" -o "$FACE_DIR/face_parsing.part" \
     && mv "$FACE_DIR/face_parsing.part" "$FACE_DIR/face_parsing_resnet18.onnx" \
     || { rm -f "$FACE_DIR/face_parsing.part"; echo "(Couldn't get it now - the app will offer to download it.)"; }
 fi
 # Person + sky engines for Masks (41 MB, once).
-for pair in "subject_modnet.onnx https://huggingface.co/Xenova/modnet/resolve/main/onnx/model.onnx" \
-            "scene_segformer_b0.onnx https://huggingface.co/Xenova/segformer-b0-finetuned-ade-512-512/resolve/main/onnx/model.onnx"; do
+for pair in "subject_modnet.onnx https://huggingface.co/Xenova/modnet/resolve/fa2fa546052fba4c08921230a26cc69a333fca12/onnx/model.onnx" \
+            "scene_segformer_b0.onnx https://huggingface.co/Xenova/segformer-b0-finetuned-ade-512-512/resolve/d3e5499fa8701ff0453ca940a8dfeae39b2f1504/onnx/model.onnx"; do
   set -- $pair
   if [ ! -f "$FACE_DIR/$1" ]; then
     echo "Getting the mask engine ($1)..."
