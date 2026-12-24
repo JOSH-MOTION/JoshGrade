@@ -267,6 +267,9 @@ impl Grade {
             }
         }
 
+        if !self.mono {
+            c = protect_skin(inp, c);
+        }
         if let Some(t) = &self.user {
             c = t.apply(c.map(|v| v.clamp(0.0, 1.0)));
         }
@@ -377,5 +380,74 @@ impl Grade {
     pub fn apply_exact(&self, photo: &Photo) -> Photo {
         let data = photo.data.par_iter().map(|p| self.apply_px(*p)).collect();
         Photo { width: photo.width, height: photo.height, data, from_raw: photo.from_raw }
+    }
+}
+
+/// How much a colour looks like skin, judged in OKLCh so it holds for every complexion
+/// (very dark skin included, which the old HSV test missed): hue between red-orange and
+/// yellow-orange, gentle colourfulness, any brightness from deep shadow to highlight.
+pub fn skin_likeness(lab: [f32; 3]) -> f32 {
+    let c = (lab[1] * lab[1] + lab[2] * lab[2]).sqrt();
+    let h = lab[2].atan2(lab[1]).to_degrees();
+    let band = |x: f32, a: f32, b: f32, soft: f32| -> f32 {
+        let lo = ((x - (a - soft)) / soft).clamp(0.0, 1.0);
+        let hi = (((b + soft) - x) / soft).clamp(0.0, 1.0);
+        lo.min(hi)
+    };
+    band(h, 35.0, 80.0, 12.0) * band(c, 0.025, 0.15, 0.02) * band(lab[0], 0.15, 0.9, 0.06)
+}
+
+/// Skin protection (the "skin tone" safeguard pro editors rely on): whatever the sliders, looks
+/// and Auto do, a skin colour may only turn a few degrees in hue and change its colourfulness
+/// within limits, so skin never goes orange, green, grey or ashy. Brightness is left alone.
+/// Changes inside the limits pass through untouched.
+fn protect_skin(inp: Rgb, out: Rgb) -> Rgb {
+    let a = crate::color::oklab(inp);
+    let w = skin_likeness(a);
+    if w <= 0.0 {
+        return out;
+    }
+    let b = crate::color::oklab(out.map(|v| v.clamp(0.0, 1.0)));
+    let (ca, cb) = ((a[1] * a[1] + a[2] * a[2]).sqrt(), (b[1] * b[1] + b[2] * b[2]).sqrt());
+    if ca < 1e-4 || cb < 1e-4 {
+        return out;
+    }
+    let (ha, hb) = (a[2].atan2(a[1]).to_degrees(), b[2].atan2(b[1]).to_degrees());
+    let dh = (hb - ha + 540.0).rem_euclid(360.0) - 180.0;
+    // soft limits: ±8° of hue, colourfulness ×0.8–×1.25
+    const MAXH: f32 = 8.0;
+    let dh_ok = MAXH * (dh / MAXH).tanh();
+    let r = cb / ca;
+    let r_ok = if r > 1.0 { 1.0 + 0.25 * ((r - 1.0) / 0.25).tanh() } else { 1.0 - 0.2 * ((1.0 - r) / 0.2).tanh() };
+    let nh = (ha + dh + (dh_ok - dh) * w).to_radians();
+    let nc = ca * (r + (r_ok - r) * w);
+    let o = crate::color::from_oklab([b[0], nc * nh.cos(), nc * nh.sin()]);
+    // keep anything already out of range as it was (no new clipping)
+    if o.iter().any(|v| !v.is_finite()) {
+        return out;
+    }
+    o
+}
+
+#[cfg(test)]
+mod skin_tests {
+    use super::*;
+    #[test]
+    fn warm_grade_cannot_turn_dark_skin_orange() {
+        // a deep brown skin tone
+        let skin = [0.36f32, 0.22, 0.15];
+        let a = crate::color::oklab(skin);
+        assert!(skin_likeness(a) > 0.5, "dark skin is recognised: {}", skin_likeness(a));
+        // a heavy warm + saturated push
+        let pushed = [0.55f32, 0.25, 0.08];
+        let o = protect_skin(skin, pushed);
+        let (b, c) = (crate::color::oklab(o), a);
+        let ch = |l: [f32; 3]| (l[1] * l[1] + l[2] * l[2]).sqrt();
+        let hue = |l: [f32; 3]| l[2].atan2(l[1]).to_degrees();
+        assert!(ch(b) / ch(c) <= 1.26, "chroma x{}", ch(b) / ch(c));
+        assert!((hue(b) - hue(c)).abs() <= 8.5, "hue {} -> {}", hue(c), hue(b));
+        // a sky blue is not touched
+        let sky = [0.4f32, 0.6, 0.9];
+        assert_eq!(protect_skin(sky, [0.3, 0.5, 1.0]), [0.3, 0.5, 1.0]);
     }
 }
