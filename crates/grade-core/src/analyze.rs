@@ -105,6 +105,109 @@ fn sample(photo: &Photo, max: usize) -> Vec<Rgb> {
 /// The full analysis: the editing rules, refined by the grade learned from professional
 /// retouchers (when the learned model is available).
 pub fn analyze(photo: &Photo) -> Analysis {
+    let mut a = analyze_learned(photo);
+    self_check(photo, &mut a);
+    a
+}
+
+/// Auto looks at its own result, like an editor would, and fixes what it overdid: blown
+/// highlights, colour that is too strong, orange skin. (The same checks the app's report shows.)
+fn self_check(photo: &Photo, a: &mut Analysis) {
+    let small = crate::output::resize_long(photo, 500);
+    let look = crate::looks::find_look("natural").map(|l| l.params).unwrap_or_else(|| crate::looks::all_looks()[0].params);
+    let before = crate::report::measure(&small);
+    let floor = a.stats.face_ev_floor.unwrap_or(f32::MIN);
+    let mut fixed: Vec<&str> = Vec::new();
+    // The camera's colour is the reference (it is matched to the camera's own picture): Auto
+    // fixes light, it doesn't recolour. White balance may move only a little unless the camera
+    // clearly got it wrong; no extra push on pinks and reds (white dresses, skin).
+    let cast_before = before.warmth.map(|w| w.abs() > 12.0).unwrap_or(false) || before.green.map(|g| g.abs() > 8.0).unwrap_or(false);
+    if !cast_before {
+        let g = a.params.wb_gains;
+        let gg = g[1].max(1e-6);
+        let (r, b) = ((g[0] / gg).clamp(0.98, 1.02), (g[2] / gg).clamp(0.98, 1.02));
+        a.params.wb_gains = [r, 1.0, b];
+    }
+    a.params.vibrance = a.params.vibrance.min(0.12);
+    a.params.saturation = a.params.saturation.min(0.04);
+    for k in [0usize, 7] {
+        a.params.hsl_sat[k] = a.params.hsl_sat[k].min(1.0);
+    }
+    for _ in 0..6 {
+        let g = crate::grade::Grade::with_adjust(&a.params, &look, &crate::adjust::Adjust::default(), 1.0);
+        let m = crate::report::measure(&g.apply_exact(&small));
+        let mut changed = false;
+        // highlights blown by the grade (not ones the camera had already lost)
+        if m.blown > 1.0 && m.blown > before.blown + 0.5 {
+            a.params.highlight_knee = (a.params.highlight_knee - 0.08).max(0.55);
+            // faces first, but not at any price: past a little lift, keep the sky and the
+            // white dress instead (faces may end up a touch darker)
+            let lowest = if m.blown > before.blown + 2.0 { floor - 0.35 } else { floor + 0.1 };
+            if a.params.exposure_ev > lowest && a.params.exposure_ev > -1.0 {
+                a.params.exposure_ev -= 0.15;
+            }
+            a.params.white = a.params.white.min(1.0);
+            if !fixed.contains(&"h") {
+                fixed.push("h");
+            }
+            changed = true;
+        }
+        // white balance: whites must stay white. If the grade tinted the things that should be
+        // neutral more than the camera did, move back toward the camera's own white balance
+        if let (Some(aw), Some(ag), Some(bw), Some(bg)) = (m.warmth, m.green, before.warmth, before.green) {
+            let tint_after = (aw.abs() - 6.0).max(0.0) + (ag.abs() - 5.0).max(0.0);
+            let tint_before = (bw.abs() - 6.0).max(0.0) + (bg.abs() - 5.0).max(0.0);
+            // and no warmer / cooler / pinker than the camera saw it by more than a little
+            let drift = (aw - bw).abs() > 5.0 || (ag - bg).abs() > 4.0;
+            if tint_after > tint_before + 1.0 || drift {
+                for k in 0..3 {
+                    a.params.wb_gains[k] = 1.0 + (a.params.wb_gains[k] - 1.0) * 0.5;
+                }
+                if !fixed.contains(&"w") {
+                    fixed.push("w");
+                }
+                changed = true;
+            }
+        }
+        // colour pushed too far
+        // (the camera's own colour is the reference: a little richer is fine, much more isn't)
+        if (m.colour > 45.0 && m.colour > before.colour + 4.0) || m.colour > before.colour * 1.15 + 2.0 {
+            a.params.vibrance *= 0.7;
+            a.params.saturation = a.params.saturation * 0.7 - 0.03;
+            if !fixed.contains(&"c") {
+                fixed.push("c");
+            }
+            changed = true;
+        }
+        // skin turned orange / red
+        if let (Some(sk), Some(sb)) = (m.skin, before.skin) {
+            if sk > 58.0 && sk > sb {
+                a.params.hsl_sat[0] *= 0.9; // red
+                a.params.hsl_sat[1] *= 0.88; // orange
+                if !fixed.contains(&"s") {
+                    fixed.push("s");
+                }
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for f in fixed {
+        a.notes.push(
+            match f {
+                "h" => "Checked the result: brought back highlights it had blown out",
+                "c" => "Checked the result: calmed colour that was too strong",
+                "w" => "Checked the result: kept whites white (closer to the camera's white balance)",
+                _ => "Checked the result: took the orange out of skin",
+            }
+            .into(),
+        );
+    }
+}
+
+fn analyze_learned(photo: &Photo) -> Analysis {
     let rules = analyze_rules(photo);
     let Some(model) = crate::learn::model() else { return rules };
     let c = model.predict(&crate::learn::features(photo, &rules.params));

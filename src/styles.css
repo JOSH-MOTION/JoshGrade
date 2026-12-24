@@ -477,3 +477,8 @@ button.quiet { background: none; }
 /* placed by the camera's clock, not by sound */
 .c-clock { color: #9fb6d6; border-color: #9fb6d6; }
 .tl-clip.c-clock { border-style: dashed; }
+
+/* report fixes */
+.r-fix { margin-left: 8px; font-size: 11px; padding: 1px 8px; border-radius: 10px; border: 1px solid var(--accent); background: transparent; color: var(--accent); cursor: pointer; }
+.r-fix:hover, .r-fix:focus-visible { background: rgba(111,168,220,.18); color: #fff; }
+.fix-all { cursor: pointer; font-size: 11px; }

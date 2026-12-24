@@ -240,6 +240,8 @@ fn load_raw_scaled(path: &Path, max_dim: Option<u32>) -> Result<(DynamicImage, O
         Intermediate::FourColor(px) => (px.width, px.height, px.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect()),
     };
     let full_dims = (w as u32, h as u32);
+    let mut lin = lin;
+    fix_clipped_highlights(&mut lin);
     let (lin, w, h) = match max_dim {
         Some(m) => shrink_linear(&lin, w, h, m),
         None => (lin, w, h),
@@ -323,4 +325,53 @@ pub fn shrink_photo(p: &Photo, max: u32) -> Photo {
         }
     }
     Photo { width: w, height: h, data, from_raw: p.from_raw }
+}
+
+/// Highlight reconstruction: where the sensor clipped, its channels clip at different points
+/// once white balance is applied, so blown whites (a dress, a sky, a window) come out pink or
+/// magenta. Find the colour a fully clipped pixel gets in this photo and fade pixels that
+/// approach it to neutral white, smoothly, like Lightroom's highlight reconstruction.
+pub(crate) fn fix_clipped_highlights(lin: &mut [f32]) {
+    use rayon::prelude::*;
+    let n = lin.len() / 3;
+    if n < 1000 {
+        return;
+    }
+    // the brightest channel value in the photo, and how many pixels sit right at it
+    let mx = lin.par_chunks(3).map(|c| c[0].max(c[1]).max(c[2])).reduce(|| 0.0, f32::max);
+    if mx <= 0.0 {
+        return;
+    }
+    let at_top: Vec<[f32; 3]> = lin.chunks(3).filter(|c| c[0].max(c[1]).max(c[2]) >= mx * 0.995).map(|c| [c[0], c[1], c[2]]).collect();
+    // a real clip is a plateau: lots of pixels with the same maximum
+    if (at_top.len() as f32) < n as f32 * 0.0002 {
+        return;
+    }
+    // colour of a fully clipped pixel: median of the plateau
+    let mut wc = [0f32; 3];
+    for k in 0..3 {
+        let mut v: Vec<f32> = at_top.iter().map(|p| p[k]).collect();
+        let m = v.len() / 2;
+        wc[k] = *v.select_nth_unstable_by(m, |a, b| a.partial_cmp(b).unwrap()).1;
+    }
+    if wc.iter().any(|v| *v <= 0.0) {
+        return;
+    }
+    let spread = wc[0].max(wc[1]).max(wc[2]) / wc[0].min(wc[1]).min(wc[2]);
+    if spread < 1.04 {
+        return; // clipped whites are already white
+    }
+    lin.par_chunks_mut(3).for_each(|c| {
+        // how close the pixel is to clipping in any channel
+        let k = (c[0] / wc[0]).max(c[1] / wc[1]).max(c[2] / wc[2]);
+        if k < 0.8 {
+            return;
+        }
+        let t = ((k - 0.8) / 0.2).clamp(0.0, 1.0);
+        let t = t * t * (3.0 - 2.0 * t);
+        let white = c[0].max(c[1]).max(c[2]);
+        for i in 0..3 {
+            c[i] = c[i] * (1.0 - t) + white * t;
+        }
+    });
 }

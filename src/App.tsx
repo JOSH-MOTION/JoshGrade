@@ -91,6 +91,38 @@ const freshLens = (): Lens => ({
   vertical: 0, horizontal: 0, rotate: 0, aspect: 0, scale: 100, x_offset: 0, y_offset: 0, constrain: true,
 });
 type ReportLine = { key: string; label: string; before: string; after: string; verdict: string; status: "good" | "warn" | "info" };
+/** What clicking "Fix" on a report line does: a step in the right direction (click again for more). */
+function reportFix(l: ReportLine): null | { label: string; apply: (a: Adjust) => void } {
+  const clamp = (v: number) => Math.max(-100, Math.min(100, v));
+  const v = l.verdict;
+  if (l.status === "good") return null;
+  switch (l.key) {
+    case "exposure":
+      if (v.includes("dark")) return { label: "Brighten", apply: (a) => void (a.exposure = clamp(a.exposure + (v.includes("too") ? 25 : 12))) };
+      if (v.includes("bright")) return { label: "Darken", apply: (a) => void (a.exposure = clamp(a.exposure - (v.includes("too") ? 25 : 12))) };
+      return null;
+    case "blown":
+      return { label: "Bring back highlights", apply: (a) => { a.highlights = clamp(a.highlights - 35); a.whites = clamp(a.whites - 20); } };
+    case "crushed":
+      return { label: "Open up shadows", apply: (a) => { a.shadows = clamp(a.shadows + 25); a.blacks = clamp(a.blacks + 15); } };
+    case "cast":
+      return { label: "Neutral whites", apply: (a) => { a.temp = 0; a.tint = 0; } };
+    case "contrast":
+      if (v.includes("flat")) return { label: "More contrast", apply: (a) => void (a.contrast = clamp(a.contrast + 15)) };
+      if (v.includes("punchy")) return { label: "Less contrast", apply: (a) => void (a.contrast = clamp(a.contrast - 15)) };
+      return null;
+    case "colour":
+      if (v.includes("muted")) return { label: "More colour", apply: (a) => void (a.vibrance = clamp(a.vibrance + 15)) };
+      return { label: "Calm colour", apply: (a) => { a.saturation = clamp(a.saturation - 12); a.vibrance = clamp(a.vibrance - 8); } };
+    case "detail":
+      return { label: "Calm colour", apply: (a) => void (a.saturation = clamp(a.saturation - 10)) };
+    case "skin":
+      if (v.includes("orange")) return { label: "Natural skin", apply: (a) => { a.sat[0] = clamp(a.sat[0] - 12); a.sat[1] = clamp(a.sat[1] - 15); } };
+      if (v.includes("grey")) return { label: "Warmer skin", apply: (a) => void (a.sat[1] = clamp(a.sat[1] + 10)) };
+      return null;
+  }
+  return null;
+}
 type Photo = { path: string; name: string; thumb?: string; saved?: string; error?: string };
 /** Star rating 0..5 and flag: 1 pick, -1 reject (like Lightroom). */
 type Mark = { r: number; f: number };
@@ -1585,8 +1617,15 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
 
         {showing && (
           <div className={g("report", "report")} data-g="report">
-            <h2>Report: original → now</h2>
-            <p className="report-hint">Measured from your photo with the current settings. It updates every time you change something.</p>
+            <div className="row">
+              <h2>Report: original → now</h2>
+              {showing.report.some((l) => l.status === "warn" && reportFix(l)) && (
+                <button className="chip fix-all" onClick={() => update((s) => showing.report.forEach((l) => l.status === "warn" && reportFix(l)?.apply(s.adjust)))}>
+                  Fix all problems
+                </button>
+              )}
+            </div>
+            <p className="report-hint">Measured from your photo with the current settings. Click Fix to correct a problem (click again for more; ⌘Z undoes).</p>
             <ul className="report-list">
               {showing.report.map((l) => (
                 <li key={l.key} className={l.status}>
@@ -1598,7 +1637,15 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
                       <span className="after">{l.after}</span>
                     </span>
                   </div>
-                  <div className="r-verdict"><span className={`dot-status ${l.status}`} aria-hidden />{l.verdict}</div>
+                  <div className="r-verdict">
+                    <span className={`dot-status ${l.status}`} aria-hidden />
+                    {l.verdict}
+                    {reportFix(l) && (
+                      <button className="r-fix" onClick={() => update((s) => reportFix(l)!.apply(s.adjust))} title="Fix this">
+                        Fix: {reportFix(l)!.label}
+                      </button>
+                    )}
+                  </div>
                 </li>
               ))}
             </ul>
