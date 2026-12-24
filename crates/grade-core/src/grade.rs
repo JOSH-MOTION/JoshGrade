@@ -75,8 +75,11 @@ impl Grade {
                     x += shadows * 2.5 * x * (1.0 - x).powi(3);
                     // 3. highlights (brights most, fades out by the midtones)
                     x += highlights * 2.5 * x.powi(3) * (1.0 - x);
-                    // 4. contrast S-curve pivoting on mid-grey
-                    x += contrast * 4.0 * (x - x * x) * (x - 0.5);
+                    // 4. contrast S-curve pivoting on mid-grey. The bend is put in the midtones and
+                    // the curve runs back to full steepness at black and at white, so adding
+                    // contrast never flattens the texture of white dresses or deep shadows.
+                    let xc = x.min(1.0);
+                    x += contrast * 4.0 * if xc >= 0.5 { (xc - 0.5) * (1.0 - xc) * (1.0 - xc) } else { -(0.5 - xc) * xc * xc } * 1.35;
                     // 5. whites / blacks: move the ends of the range
                     x += whites * 1.6 * x.powi(4) + blacks * 1.6 * (1.0 - x).powi(4);
                     // 6. parametric curve regions (Highlights, Lights, Darks, Shadows)
@@ -90,10 +93,28 @@ impl Grade {
                     }
                     x = x.max(0.0);
                 }
-                // 5. highlight shoulder – smooth roll-off instead of clipping
-                if x > knee {
-                    x = knee + (1.0 - knee) * ((x - knee) / (1.0 - knee)).tanh();
-                }
+                x
+            })
+            .collect::<Vec<f32>>();
+        // 7. highlight shoulder. The brightest thing this photo can contain (a fully white
+        // pixel after white balance and exposure) lands exactly on white, and everything between
+        // the knee and it is spread over the remaining range as evenly as possible — so lace,
+        // clouds and backdrop folds keep their texture instead of being squashed flat (a
+        // Reinhard-style hyperbola: slope 1 at the knee, never flat before white). When
+        // nothing goes past white, highlights are left untouched.
+        let top_in = to_display(gain[0].max(gain[1]).max(gain[2]).max(1.0));
+        let top_i = ((top_in / CURVE_MAX * (CURVE_N - 1) as f32).ceil() as usize).min(CURVE_N - 1);
+        let xm = curve[..=top_i].iter().cloned().fold(1.0f32, f32::max);
+        let p = ((xm - knee) / (1.0 - knee)).max(1.0);
+        let curve = curve
+            .into_iter()
+            .map(|x| {
+                let x = if x > knee {
+                    let t = ((x - knee) / (xm - knee).max(1e-4)).min(1.0);
+                    knee + (1.0 - knee) * (p * t / (1.0 + (p - 1.0) * t))
+                } else {
+                    x
+                };
                 x.clamp(0.0, 1.0)
             })
             .collect();

@@ -133,7 +133,7 @@ fn self_check(photo: &Photo, a: &mut Analysis) {
     for k in [0usize, 7] {
         a.params.hsl_sat[k] = a.params.hsl_sat[k].min(1.0);
     }
-    for _ in 0..6 {
+    for _ in 0..10 {
         let g = crate::grade::Grade::with_adjust(&a.params, &look, &crate::adjust::Adjust::default(), 1.0);
         let m = crate::report::measure(&g.apply_exact(&small));
         let mut changed = false;
@@ -147,6 +147,33 @@ fn self_check(photo: &Photo, a: &mut Analysis) {
                 a.params.exposure_ev -= 0.15;
             }
             a.params.white = a.params.white.min(1.0);
+            if !fixed.contains(&"h") {
+                fixed.push("h");
+            }
+            changed = true;
+        }
+        // highlight texture (white dress lace, clouds, the backdrop's folds): lifting a dark face
+        // must not flatten everything bright. Compare fine detail in the bright parts.
+        let hd = highlight_texture_ratio(&small, &g.apply_exact(&small));
+        if std::env::var("JOSHGRADE_DEBUG").is_ok() {
+            eprintln!("self-check: hl texture {hd:.2} knee {:.2} ev {:.2} white {:.2} contrast {:.2} shadows {:.2} blown {:.2}", a.params.highlight_knee, a.params.exposure_ev, a.params.white, a.params.contrast, a.params.shadows, m.blown);
+        }
+        if hd < 0.85 && (a.params.white < 0.97 || a.params.contrast > 0.05 || a.params.highlight_knee > 0.56) {
+            // in order: stop stretching the brights past white, ease the contrast S-curve
+            // (it flattens the top end), then start the highlight roll-off lower
+            if a.params.white < 0.97 {
+                a.params.white = (a.params.white + 0.05).min(1.0);
+            } else if a.params.contrast > 0.05 {
+                a.params.contrast *= 0.7;
+            } else {
+                a.params.highlight_knee = (a.params.highlight_knee - 0.07).max(0.55);
+            }
+            if !fixed.contains(&"h") {
+                fixed.push("h");
+            }
+            changed = true;
+        } else if hd < 0.7 && a.params.exposure_ev > floor - 0.2 && a.params.exposure_ev > -1.0 {
+            a.params.exposure_ev -= 0.1;
             if !fixed.contains(&"h") {
                 fixed.push("h");
             }
@@ -603,5 +630,35 @@ pub fn analyze_rules(photo: &Photo) -> Analysis {
             mean_saturation: mean_sat,
             face_ev_floor,
         },
+    }
+}
+
+/// How much of the fine texture in the bright parts of the photo survives the grade
+/// (1.0 = all of it). Bright = brightest fifth of the original, excluding pixels the camera had
+/// already clipped (nothing can be brought back there).
+fn highlight_texture_ratio(orig: &Photo, graded: &Photo) -> f32 {
+    let (w, h) = (orig.width as usize, orig.height as usize);
+    if w < 3 || h < 3 || graded.width != orig.width || graded.height != orig.height {
+        return 1.0;
+    }
+    let lo: Vec<f32> = orig.data.iter().map(|p| crate::color::luma(*p)).collect();
+    let lg: Vec<f32> = graded.data.iter().map(|p| crate::color::luma(*p)).collect();
+    let (mut a, mut b, mut n) = (0.0f64, 0.0f64, 0usize);
+    for yy in 0..h - 1 {
+        for xx in 0..w - 1 {
+            let i = yy * w + xx;
+            // bright but not already clipped by the camera
+            if lo[i] < 0.82 || crate::color::max3(orig.data[i]) > 0.975 {
+                continue;
+            }
+            a += ((lo[i + 1] - lo[i]).abs() + (lo[i + w] - lo[i]).abs()) as f64;
+            b += ((lg[i + 1] - lg[i]).abs() + (lg[i + w] - lg[i]).abs()) as f64;
+            n += 1;
+        }
+    }
+    if n < 200 || a < 1e-3 {
+        1.0
+    } else {
+        (b / a) as f32
     }
 }
