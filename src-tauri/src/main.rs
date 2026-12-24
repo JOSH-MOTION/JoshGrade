@@ -332,6 +332,39 @@ async fn preview(state: St<'_>, path: String, settings: Settings, with_before: b
     .await
 }
 
+/// The photo before colour grading (lens corrections, spot removal and retouch done, turned),
+/// for the graphics-chip preview: it is sent once, then each slider move only sends the grade
+/// as a small 3D colour table (`grade_lut`) and the graphics chip redraws instantly.
+#[tauri::command]
+async fn gpu_base(state: St<'_>, path: String, settings: Settings) -> Result<String, String> {
+    let st = Arc::clone(&state);
+    blocking(move || {
+        let e = cached(&st, &path)?;
+        let (base, _) = e.base(&settings.retouch)?;
+        let src: &Photo = base.as_deref().unwrap_or(&e.photo);
+        let lensed = e.lensed(src, &settings.lens);
+        let p = if settings.spots.is_empty() { lensed.into_owned() } else { grade_core::spots::apply_whole(&lensed, &settings.spots) };
+        let cr = settings.crop;
+        let p = geometry::turn(&p, cr.rot90, cr.flip_h);
+        jpeg_url(&p, 94)
+    })
+    .await
+}
+
+/// The colour grade for these settings as a 33×33×33 table (8-bit RGB, red fastest), base64.
+#[tauri::command]
+async fn grade_lut(state: St<'_>, path: String, settings: Settings) -> Result<String, String> {
+    let st = Arc::clone(&state);
+    blocking(move || {
+        let e = cached(&st, &path)?;
+        let grade = grade_core::grade_with(&e.analysis, &settings).map_err(|e| e.to_string())?;
+        let lut = grade.bake(33);
+        let bytes: Vec<u8> = lut.iter().flat_map(|c| c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)).collect();
+        Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+    })
+    .await
+}
+
 /// A sharp, full-resolution piece of the photo for zooming in. `region` = x, y, w, h as
 /// fractions of the (turned) photo; the result is at most `max_px` on its long side.
 #[tauri::command]
@@ -775,6 +808,8 @@ fn main() {
             thumbnail,
             preview,
             focus_mask,
+            gpu_base,
+            grade_lut,
             catalog_load,
             catalog_save,
             look_thumbs,

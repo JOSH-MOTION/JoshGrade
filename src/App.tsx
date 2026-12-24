@@ -9,6 +9,7 @@ import { Tip } from "./Tip";
 import { CurveEditor, Curves, freshCurves } from "./CurveEditor";
 import { Crop, cropActive, cropToAspect, fitCrop, freshCrop, Viewer } from "./Viewer";
 import { type Spot, type SpotKind } from "./Spots";
+import { GpuGrade } from "./Gpu";
 import { GradeWheel, type Wheel } from "./GradeWheel";
 import { Brush, KINDS, Mask, MaskAdjust, MaskKind, freshMaskAdjust, isAi, newMask } from "./Masks";
 
@@ -764,6 +765,9 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
   // full render (with scopes and report) follows as soon as it stops, like Lightroom.
   const seq = useRef(0);
   const shownSeq = useRef(0);
+  // graphics-chip preview (null when the computer has none: then the quick render runs on the processor)
+  const gpu = useRef<GpuGrade | null | undefined>(undefined);
+  const gpuBaseLoading = useRef<string | null>(null);
   const inflight = useRef(false);
   const prefetchTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fullTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -781,7 +785,43 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
     setBeforeUrl(beforeCache.current[path] ?? null);
     setLoading(true);
     const s = eff(settings);
+    // While dragging, the graphics chip can redraw the colour grade instantly when nothing
+    // else (masks, clarity, noise reduction, vignette, grain) needs the processor.
+    if (gpu.current === undefined) gpu.current = GpuGrade.create();
+    const dt = s.detail;
+    const gpuOk = !!gpu.current && !(s.masks ?? []).length && !dt.noise && !dt.color_noise && !dt.texture && !dt.clarity && !dt.dehaze && !dt.vignette && !dt.grain;
+    const baseKey = JSON.stringify([path, s.lens, s.spots, s.retouch, s.crop.rot90, s.crop.flip_h]);
+    if (gpuOk && gpu.current!.baseKey !== baseKey && gpuBaseLoading.current !== baseKey) {
+      gpu.current!.forget();
+      gpuBaseLoading.current = baseKey;
+      invoke<string>("gpu_base", { path, settings: s })
+        .then((url) => gpu.current!.setBase(url, baseKey))
+        .catch(() => {})
+        .finally(() => (gpuBaseLoading.current = null));
+    }
+    const mkGpu = () => {
+      const my = ++seq.current;
+      inflight.current = true;
+      invoke<string>("grade_lut", { path, settings: s })
+        .then(async (lut) => {
+          const g = gpu.current!;
+          if (g.baseKey !== baseKey) return;
+          g.setLut(lut);
+          const url = await g.render();
+          if (my <= shownSeq.current || lastPath.current !== path) return;
+          shownSeq.current = my;
+          setPreview((prev) => (prev && prev.path === path ? { ...prev, after: url } : prev));
+        })
+        .catch(() => {})
+        .finally(() => {
+          inflight.current = false;
+          const next = queued.current;
+          queued.current = null;
+          next?.();
+        });
+    };
     const mk = (draft: boolean) => () => {
+      if (draft && gpuOk && gpu.current!.baseKey === baseKey) return mkGpu();
       const my = ++seq.current;
       inflight.current = true;
       invoke<Preview & { before?: string | null; draft?: boolean }>("preview", { path, settings: s, withBefore: !beforeCache.current[path], clipping, draft })
