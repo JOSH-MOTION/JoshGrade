@@ -24,3 +24,14 @@ refs/lightroom_auto/), and with Canon DPP defaults (refs/dpp/).
 |---|---|---|---|---|---|---|---|---|---|
 | as shot | 2.8 | 3.0 | 2.5 | 3.6 | 1.9 | 3.0 | -0.3 L* | +5.8° | ×0.90 |
 | Auto | 5.3 | 4.3 | 5.7 | 4.1 | 4.1 | 5.1 | +6.9 L* | +4.6° | ×1.09 |
+
+## After the colour-engine work (same 10 photos, same reference)
+
+| JoshGrade | dE all | skin | neutrals | highlights | shadows | saturated | brightness | skin hue | skin chroma | highlight texture |
+|---|---|---|---|---|---|---|---|---|---|---|
+| as shot (PV2 + camera character) | 2.7 | 2.4 | 2.4 | 3.5 | 1.8 | 2.9 | -0.3 L* | +1.5° | ×0.96 | ×0.80 |
+| Auto | 4.4 | 4.2 | 4.2 | 3.8 | 3.7 | 3.8 | +2.7 L* | +0.6° | ×1.07 | ×0.66 (was ×0.47) |
+
+Auto is meant to differ from the camera (it lifts dark faces and balances light), so its dE is
+not a target in itself; skin hue/chroma and highlight texture are. Still to do: Lightroom and
+DPP reference exports (none yet), Sony ARW samples (none yet).
