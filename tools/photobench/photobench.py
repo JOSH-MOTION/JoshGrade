@@ -103,6 +103,8 @@ def main():
     ap.add_argument("--long", type=int, default=1600)
     ap.add_argument("--bin", default=os.path.expanduser("/home/claude/target/release/examples/benchrender"))
     ap.add_argument("--out", default="out", help="results folder inside the bench (one per engine version)")
+    ap.add_argument("--skip-render", action="store_true", help="reuse JoshGrade renders already in --out")
+    ap.add_argument("--engines", default="", help="comma list of refs/ folders (e.g. rawtherapee,darktable) to score as candidates against the remaining references, next to JoshGrade")
     a = ap.parse_args()
     B = os.path.abspath(a.bench)
     out = os.path.join(B, a.out)
@@ -124,9 +126,21 @@ def main():
                     # carry the RAW's orientation so the reference is upright too
                     subprocess.run(["exiftool", "-q", "-overwrite_original", "-tagsFromFile", r, "-Orientation", dst], capture_output=True)
                     break
-    subprocess.run([a.bin, out, str(a.long)] + raws, check=True)
-    refs = sorted(d for d in os.listdir(os.path.join(B, "refs")) if os.path.isdir(os.path.join(B, "refs", d)))
+    if not a.skip_render:
+        subprocess.run([a.bin, out, str(a.long)] + raws, check=True)
+    engines = [e for e in a.engines.split(",") if e]
+    refs = sorted(d for d in os.listdir(os.path.join(B, "refs")) if os.path.isdir(os.path.join(B, "refs", d)) and d not in engines)
     cands = ["jg_std_asshot", "jg_std_auto", "jg_cam_asshot", "jg_cam_auto"]
+    # other RAW developers scored the same way: their export, upright and at JoshGrade's size
+    for e in engines:
+        for r in raws:
+            stem = os.path.splitext(os.path.basename(r))[0]
+            src = [p for p in glob.glob(os.path.join(B, "refs", e, stem + ".*")) if p.lower().endswith((".jpg", ".jpeg", ".png", ".tif", ".tiff"))]
+            dst = os.path.join(out, f"{stem}__{e}.png")
+            if src and not os.path.exists(dst):
+                size = Image.open(os.path.join(out, f"{stem}__skin.png")).size
+                ImageOps.exif_transpose(Image.open(src[0])).convert("RGB").resize(size, Image.LANCZOS).save(dst)
+        cands.append(e)
     rows, scores = [], []
     for r in raws:
         stem = os.path.splitext(os.path.basename(r))[0]
