@@ -223,25 +223,51 @@ fn load_raw_scaled(path: &Path, max_dim: Option<u32>) -> Result<(DynamicImage, O
 
     // Develop to *linear* sRGB (we skip rawler's gamma step and encode ourselves,
     // keeping full float precision and highlight headroom).
-    let develop = RawDevelop::new_with(&[
-        ProcessingStep::Rescale,
-        ProcessingStep::Demosaic,
-        ProcessingStep::FujiRotate,
-        ProcessingStep::CropActiveArea,
-        ProcessingStep::WhiteBalance,
-        ProcessingStep::Calibrate,
-        ProcessingStep::CropDefault,
-    ]);
-    let inter = develop.develop_intermediate(&rawimage).map_err(raw_err)?;
-    // linear first (shrinking, if asked, happens in linear light), display encoding after
-    let (w, h, lin): (usize, usize, Vec<f32>) = match inter {
-        Intermediate::ThreeColor(px) => (px.width, px.height, px.data.iter().flat_map(|p| p.iter().copied()).collect()),
-        Intermediate::Monochrome(px) => (px.width, px.height, px.data.iter().flat_map(|v| [*v, *v, *v]).collect()),
-        Intermediate::FourColor(px) => (px.width, px.height, px.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect()),
+    // Process version 2 (default): our own white balance, colour matrix and highlight
+    // reconstruction on unclipped data (see raw2). Version 1 (JOSHGRADE_PV1=1) is the old path.
+    let pv2 = std::env::var_os("JOSHGRADE_PV1").is_none();
+    let pv2_out = if pv2 {
+        let develop = RawDevelop::new_with(&[ProcessingStep::Rescale, ProcessingStep::Demosaic, ProcessingStep::FujiRotate, ProcessingStep::CropActiveArea, ProcessingStep::CropDefault]);
+        match develop.develop_intermediate(&rawimage) {
+            Ok(Intermediate::ThreeColor(px)) => {
+                let (w, h) = (px.width, px.height);
+                let cam: Vec<f32> = px.data.iter().flat_map(|p| p.iter().copied()).collect();
+                crate::raw2::develop(cam, w, h, &rawimage).map(|d| {
+                    if std::env::var_os("JOSHGRADE_DEBUG").is_some() {
+                        eprintln!("  PV2: {:.2}% of the frame fully clipped, {:.2}% rebuilt", d.clipped_pct, d.rebuilt_pct);
+                    }
+                    (d.width, d.height, d.lin)
+                })
+            }
+            _ => None, // 4-colour and monochrome sensors: version 1
+        }
+    } else {
+        None
+    };
+    let (w, h, lin): (usize, usize, Vec<f32>) = match pv2_out {
+        Some(v) => v,
+        None => {
+            let develop = RawDevelop::new_with(&[
+                ProcessingStep::Rescale,
+                ProcessingStep::Demosaic,
+                ProcessingStep::FujiRotate,
+                ProcessingStep::CropActiveArea,
+                ProcessingStep::WhiteBalance,
+                ProcessingStep::Calibrate,
+                ProcessingStep::CropDefault,
+            ]);
+            let inter = develop.develop_intermediate(&rawimage).map_err(raw_err)?;
+            // linear first (shrinking, if asked, happens in linear light), display encoding after
+            let (w, h, mut lin): (usize, usize, Vec<f32>) = match inter {
+                Intermediate::ThreeColor(px) => (px.width, px.height, px.data.iter().flat_map(|p| p.iter().copied()).collect()),
+                Intermediate::Monochrome(px) => (px.width, px.height, px.data.iter().flat_map(|v| [*v, *v, *v]).collect()),
+                Intermediate::FourColor(px) => (px.width, px.height, px.data.iter().flat_map(|p| [p[0], p[1], p[2]]).collect()),
+            };
+            fix_clipped_highlights(&mut lin);
+            (w, h, lin)
+        }
     };
     let full_dims = (w as u32, h as u32);
-    let mut lin = lin;
-    fix_clipped_highlights(&mut lin);
     let (lin, w, h) = match max_dim {
         Some(m) => shrink_linear(&lin, w, h, m),
         None => (lin, w, h),

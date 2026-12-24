@@ -61,6 +61,22 @@ def stats(cand, ref, skin):
     for k, m in regions.items():
         out[f"dE_{k}"] = float(np.mean(de[m])) if m.sum() > 200 else None
     out["dE_p95"] = float(np.percentile(de, 95))
+    # highlight detail: texture (local contrast) left in the bright areas, ours vs reference
+    # (> 1 = more detail kept than the reference)
+    hm = Lr > 85
+    if hm.sum() > 500:
+        def tex(L):
+            gx = np.abs(np.diff(L, axis=1))[:-1, :]
+            gy = np.abs(np.diff(L, axis=0))[:, :-1]
+            return (gx + gy)[hm[:-1, :-1]].mean()
+        out["hl_detail"] = float(tex(lab_c[..., 0]) / max(tex(Lr), 1e-6))
+        # colour blotches in near-white areas (pink/cyan clipping artefacts): 95th percentile of
+        # chroma there, ours minus the reference's
+        _, Cc, _ = oklch(cand[hm])
+        _, Cf, _ = oklch(ref[hm])
+        out["hl_blotch"] = float((np.percentile(Cc, 95) - np.percentile(Cf, 95)) * 100)
+    else:
+        out["hl_detail"] = out["hl_blotch"] = None
     out["L_diff"] = float(np.median(lab_c[..., 0]) - np.median(Lr))
     out["white_pct"] = float((cand.min(-1) > 0.99).mean() * 100)
     out["ref_white_pct"] = float((ref.min(-1) > 0.99).mean() * 100)
@@ -86,9 +102,10 @@ def main():
     ap.add_argument("bench")
     ap.add_argument("--long", type=int, default=1600)
     ap.add_argument("--bin", default=os.path.expanduser("/home/claude/target/release/examples/benchrender"))
+    ap.add_argument("--out", default="out", help="results folder inside the bench (one per engine version)")
     a = ap.parse_args()
     B = os.path.abspath(a.bench)
-    out = os.path.join(B, "out")
+    out = os.path.join(B, a.out)
     os.makedirs(out, exist_ok=True)
     raws = sorted(f for f in glob.glob(os.path.join(B, "raw", "*")) if f.lower().endswith(RAW_EXT) and os.path.getsize(f) > 0)
     if not raws:
@@ -141,20 +158,20 @@ def main():
         for c in cands:
             rs = [s for s in scores if s["ref"] == ref and s["cand"] == c]
             if rs:
-                summary.append(dict(ref=ref, cand=c, n=len(rs), **{k: mean(k, rs) for k in ["dE_all", "dE_skin", "dE_neutrals", "dE_highlights", "dE_shadows", "dE_saturated", "dE_p95", "L_diff", "skin_hue_shift", "skin_chroma_ratio", "white_pct", "ref_white_pct"]}))
+                summary.append(dict(ref=ref, cand=c, n=len(rs), **{k: mean(k, rs) for k in ["dE_all", "dE_skin", "dE_neutrals", "dE_highlights", "dE_shadows", "dE_saturated", "dE_p95", "L_diff", "skin_hue_shift", "skin_chroma_ratio", "white_pct", "ref_white_pct", "hl_detail", "hl_blotch"]}))
     json.dump(summary, open(os.path.join(out, "summary.json"), "w"), indent=1)
     f = lambda v, d=1: "–" if v is None else f"{v:.{d}f}"
     h = ["<!doctype html><meta charset=utf-8><title>JoshGrade photo bench</title><style>body{font:13px system-ui;background:#151515;color:#ddd;margin:20px}table{border-collapse:collapse}td,th{border:1px solid #333;padding:4px 8px;text-align:right}th{background:#222}img{height:220px;margin-right:4px}.row{margin:18px 0;border-top:1px solid #333;padding-top:10px}</style>",
          "<h1>JoshGrade photo bench</h1><p>Lower dE00 = closer to the reference. Skin hue shift in degrees (OKLCh; + means more yellow/orange than the reference). Skin chroma ratio &gt; 1 = more saturated skin.</p>",
-         "<h2>Summary</h2><table><tr><th>reference</th><th>JoshGrade</th><th>photos</th><th>dE all</th><th>dE skin</th><th>dE neutrals</th><th>dE highlights</th><th>dE shadows</th><th>dE saturated</th><th>dE p95</th><th>brightness diff (L*)</th><th>skin hue shift °</th><th>skin chroma ×</th><th>pure white % (ours / ref)</th></tr>"]
+         "<h2>Summary</h2><table><tr><th>reference</th><th>JoshGrade</th><th>photos</th><th>dE all</th><th>dE skin</th><th>dE neutrals</th><th>dE highlights</th><th>dE shadows</th><th>dE saturated</th><th>dE p95</th><th>brightness diff (L*)</th><th>skin hue shift °</th><th>skin chroma ×</th><th>pure white % (ours / ref)</th><th>highlight detail ×</th></tr>"]
     for s in summary:
-        h.append(f"<tr><td>{s['ref']}</td><td>{s['cand']}</td><td>{s['n']}</td><td>{f(s['dE_all'])}</td><td>{f(s['dE_skin'])}</td><td>{f(s['dE_neutrals'])}</td><td>{f(s['dE_highlights'])}</td><td>{f(s['dE_shadows'])}</td><td>{f(s['dE_saturated'])}</td><td>{f(s['dE_p95'])}</td><td>{f(s['L_diff'])}</td><td>{f(s['skin_hue_shift'])}</td><td>{f(s['skin_chroma_ratio'],2)}</td><td>{f(s['white_pct'],2)} / {f(s['ref_white_pct'],2)}</td></tr>")
+        h.append(f"<tr><td>{s['ref']}</td><td>{s['cand']}</td><td>{s['n']}</td><td>{f(s['dE_all'])}</td><td>{f(s['dE_skin'])}</td><td>{f(s['dE_neutrals'])}</td><td>{f(s['dE_highlights'])}</td><td>{f(s['dE_shadows'])}</td><td>{f(s['dE_saturated'])}</td><td>{f(s['dE_p95'])}</td><td>{f(s['L_diff'])}</td><td>{f(s['skin_hue_shift'])}</td><td>{f(s['skin_chroma_ratio'],2)}</td><td>{f(s['white_pct'],2)} / {f(s['ref_white_pct'],2)}</td><td>{f(s['hl_detail'],2)}</td></tr>")
     h.append("</table><h2>Photos</h2>")
     for stem, ref, c, rp, cp, hp, st in rows:
         h.append(f"<div class=row><b>{html.escape(stem)}</b> — {html.escape(ref)} vs {c} — dE all {f(st['dE_all'])}, skin {f(st['dE_skin'])}, highlights {f(st['dE_highlights'])}, skin hue {f(st['skin_hue_shift'])}°<br><img src='{html.escape(rp)}' title=reference><img src='{cp}' title=JoshGrade><img src='{hp}' title='difference (blue = same, red = very different)'></div>")
     open(os.path.join(out, "report.html"), "w").write("\n".join(h))
     for s in summary:
-        print(f"{s['ref']:10} {s['cand']:10} n={s['n']:2} dE all {f(s['dE_all'])} skin {f(s['dE_skin'])} neutrals {f(s['dE_neutrals'])} highlights {f(s['dE_highlights'])} shadows {f(s['dE_shadows'])} saturated {f(s['dE_saturated'])} | L {f(s['L_diff'])} skin hue {f(s['skin_hue_shift'])}° chroma x{f(s['skin_chroma_ratio'],2)}")
+        print(f"{s['ref']:10} {s['cand']:10} n={s['n']:2} dE all {f(s['dE_all'])} skin {f(s['dE_skin'])} neutrals {f(s['dE_neutrals'])} highlights {f(s['dE_highlights'])} shadows {f(s['dE_shadows'])} saturated {f(s['dE_saturated'])} | L {f(s['L_diff'])} skin hue {f(s['skin_hue_shift'])}° chroma x{f(s['skin_chroma_ratio'],2)} | highlight detail x{f(s['hl_detail'],2)} blotch {f(s['hl_blotch'],2)} | pure white {f(s['white_pct'],2)}% (ref {f(s['ref_white_pct'],2)}%)")
 
 
 if __name__ == "__main__":
