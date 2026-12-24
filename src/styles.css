@@ -130,6 +130,7 @@ h2 { font-size: 12px; color: var(--muted); }
 .look.on span { color: #fff; }
 .look:hover:not(.on) { background: none; border-color: #555; }
 .look-desc { margin: 8px 0 4px; color: var(--muted); font-size: 12px; min-height: 34px; }
+.match-btn { margin: 2px 0 10px; width: 100%; }
 
 /* sliders */
 .slider { margin-top: 8px; }

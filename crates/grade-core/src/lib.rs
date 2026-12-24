@@ -22,6 +22,7 @@ pub mod lens;
 pub mod lut;
 pub mod output;
 pub mod raw2;
+pub mod matching;
 pub mod spots;
 pub mod masks;
 pub mod report;

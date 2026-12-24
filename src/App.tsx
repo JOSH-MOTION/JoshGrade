@@ -310,6 +310,7 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
   const [batch, setBatch] = useState<{ done: number; total: number; running: boolean; dir: string; failed: number } | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const [toast, setToast] = useState<{ text: string; reveal?: string } | null>(null);
+  const [matching, setMatching] = useState(false);
   const beforeCache = useRef<Record<string, string>>({});
   const [beforeUrl, setBeforeUrl] = useState<string | null>(null);
 
@@ -411,6 +412,25 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
     },
     [current, lastUsed],
   );
+  const matchPhoto = async () => {
+    if (!current) return;
+    const r = await open({ multiple: false, title: "Choose a photo whose look you want", filters: [{ name: "Photos", extensions: [...EXTENSIONS, ...EXTENSIONS.map((e) => e.toUpperCase())] }] });
+    const ref = Array.isArray(r) ? r[0] : r;
+    if (!ref) return;
+    setMatching(true);
+    try {
+      const [adj, left] = await invoke<[Adjust, number]>("match_reference", { path: current.path, settings: eff(settings), reference: ref });
+      update((s) => {
+        const keep = s.adjust;
+        s.adjust = { ...keep, exposure: adj.exposure, contrast: adj.contrast, highlights: adj.highlights, shadows: adj.shadows, whites: adj.whites, blacks: adj.blacks, temp: adj.temp, tint: adj.tint, vibrance: adj.vibrance, saturation: adj.saturation, sat: adj.sat };
+      });
+      setToast({ text: left < 0.6 ? "Matched the look — the sliders show what changed (⌘Z undoes)." : "Got part of the way: the photos are quite different. The sliders show what changed (⌘Z undoes)." });
+    } catch (e) {
+      setToast({ text: `Couldn't match: ${e}` });
+    } finally {
+      setMatching(false);
+    }
+  };
   const undo = (redo = false) => {
     if (!current) return;
     const h = history.current[current.path];
@@ -1415,6 +1435,9 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
             ))}
           </div>
           <p className="look-desc">{looks.find((l) => l.id === settings.look)?.description}</p>
+          <button className="chip match-btn" disabled={!current || matching} onClick={matchPhoto} title="Pick a photo whose look you like. JoshGrade sets the ordinary sliders (light, colour, mixer) so this photo gets that look — you can see and change every value.">
+            {matching ? "Matching…" : "Match a photo's look…"}
+          </button>
           {presets.length > 0 && (
             <div className="presets">
               <span className="field-label">Your presets</span>

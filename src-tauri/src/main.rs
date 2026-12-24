@@ -649,6 +649,18 @@ async fn wb_pick(state: St<'_>, path: String, settings: Settings, x: f32, y: f32
     .await
 }
 
+/// Match a reference photo's look: the slider values that give this photo its tonality and colour.
+#[tauri::command]
+async fn match_reference(state: St<'_>, path: String, settings: Settings, reference: String) -> Result<(grade_core::Adjust, f32), String> {
+    let st = Arc::clone(&state);
+    blocking(move || {
+        let e = cached(&st, &path)?;
+        let (r, _) = grade_core::decode::load_preview(std::path::Path::new(&reference), 800).map_err(|e| e.to_string())?;
+        Ok(grade_core::matching::match_reference(&e.photo, &e.analysis, &settings, &r))
+    })
+    .await
+}
+
 /// A red see-through picture of where one mask is, the same size as the preview.
 #[tauri::command]
 async fn mask_overlay(state: St<'_>, path: String, settings: Settings, index: usize) -> Result<String, String> {
@@ -803,6 +815,7 @@ fn main() {
         .manage(Arc::new(video::VideoState::default()))
         .manage(Arc::new(jobs::Jobs::default()))
         .invoke_handler(tauri::generate_handler![
+            match_reference,
             list_looks,
             collect_photos,
             thumbnail,
