@@ -82,7 +82,7 @@ const freshDetail = (): Detail => ({
   vignette: 0, vignette_midpoint: 50, vignette_feather: 50, grain: 0, grain_size: 25,
 });
 type Retouch = { enabled: boolean; blemishes: number; smooth: number; even: number; shine: number; keep_moles: boolean; keep_freckles: boolean };
-type Settings = { auto: boolean; look: string; strength: number; adjust: Adjust; retouch: Retouch; crop: Crop; curves: Curves; detail: Detail; masks: Mask[]; lens: Lens; spots: Spot[] };
+type Settings = { auto: boolean; look: string; strength: number; adjust: Adjust; retouch: Retouch; crop: Crop; curves: Curves; detail: Detail; masks: Mask[]; lens: Lens; spots: Spot[]; process?: number; profile?: string };
 type Lens = {
   distortion: number; vignetting: number; vignetting_mid: number; remove_ca: boolean; defringe_purple: number; defringe_green: number;
   vertical: number; horizontal: number; rotate: number; aspect: number; scale: number; x_offset: number; y_offset: number; constrain: boolean;
@@ -156,7 +156,11 @@ const freshAdjust = (): Adjust => ({
   grading: freshGrading(), param: [0, 0, 0, 0], calibration: freshCalibration(),
 });
 const freshRetouch = (): Retouch => ({ enabled: false, blemishes: 1, smooth: 0.45, even: 0.5, shine: 0.35, keep_moles: true, keep_freckles: true });
-const freshSettings = (): Settings => ({ auto: true, look: "natural", strength: 1, adjust: freshAdjust(), retouch: freshRetouch(), crop: freshCrop(), curves: freshCurves(), detail: freshDetail(), masks: [], lens: freshLens(), spots: [] });
+/** Current photo-engine version; edits saved without one render with version 1. */
+const PROCESS = 2;
+/** New photos start on the current engine; the profile carries over from the last photo only if that was on it too. */
+const forNewPhoto = (s: Settings): Settings => ({ ...s, process: PROCESS, profile: s.process === PROCESS && s.profile ? s.profile : "camera" });
+const freshSettings = (): Settings => ({ auto: true, look: "natural", strength: 1, adjust: freshAdjust(), retouch: freshRetouch(), crop: freshCrop(), curves: freshCurves(), detail: freshDetail(), masks: [], lens: freshLens(), spots: [], process: PROCESS, profile: "camera" });
 const clone = <T,>(s: T): T => JSON.parse(JSON.stringify(s));
 
 const EXTENSIONS = [
@@ -376,7 +380,7 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
   };
   // A photo takes your latest settings the first time you open it, then keeps its own.
   useEffect(() => {
-    if (current && !settingsMap[current.path]) setSettingsMap((m) => ({ ...m, [current.path]: { ...clone(lastUsed), crop: freshCrop(), masks: [], spots: [] } }));
+    if (current && !settingsMap[current.path]) setSettingsMap((m) => ({ ...m, [current.path]: forNewPhoto({ ...clone(lastUsed), crop: freshCrop(), masks: [], spots: [] }) }));
   }, [current?.path]);
 
   // ---------- history (undo / redo), per photo
@@ -474,7 +478,7 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
   const applyParts = (src: Settings, withParts: Part[], paths: string[]) => {
     const targets = paths.filter((p) => p !== current?.path || src !== settings);
     for (const p of targets) remember(p, settingsMap[p] ?? lastUsed);
-    setSettingsMap((m) => ({ ...m, ...Object.fromEntries(targets.map((p) => [p, mergeParts(normalize(m[p] ?? { ...clone(lastUsed), crop: freshCrop(), masks: [], spots: [] }), src, withParts)])) }));
+    setSettingsMap((m) => ({ ...m, ...Object.fromEntries(targets.map((p) => [p, mergeParts(normalize(m[p] ?? forNewPhoto({ ...clone(lastUsed), crop: freshCrop(), masks: [], spots: [] })), src, withParts)])) }));
     return targets.length;
   };
   const pasteSettings = (targets?: string[]) => {
@@ -1590,6 +1594,20 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
               <span className="switch-ui" aria-hidden />
             </label>
           </div>
+          {(settings.process ?? 1) >= 2 ? (
+            <label className="profile-row" title="JoshGrade Standard: one fixed, accurate colour profile for every photo — the same skin and whites from shot to shot. Camera Match: follows each photo's in-camera JPEG (its Picture Style and Auto Lighting Optimizer), so it can change from photo to photo.">
+              <span className="field-label">Profile</span>
+              <select value={settings.profile ?? "camera"} onChange={(e) => update((s) => void (s.profile = e.target.value))} aria-label="Colour profile">
+                <option value="standard">JoshGrade Standard (preview)</option>
+                <option value="camera">Camera Match</option>
+              </select>
+            </label>
+          ) : (
+            <div className="pv-note">
+              Edited with the earlier engine (version 1) — it looks exactly as before.{" "}
+              <button className="link" onClick={() => update((s) => { s.process = PROCESS; s.profile = "camera"; })}>Use the current engine</button>
+            </div>
+          )}
           <Slider label="Exposure" tip="s_exposure" value={a.exposure} auto={auto.exposure} onChange={setAdj("exposure")} />
           <Slider label="Contrast" tip="s_contrast" value={a.contrast} auto={auto.contrast} onChange={setAdj("contrast")} />
           <Slider label="Highlights" tip="s_highlights" value={a.highlights} auto={auto.highlights} onChange={setAdj("highlights")} />
@@ -1789,6 +1807,13 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
 
         <div className={g("", "calibration")} data-g="calibration">
           <h2><Tip k="c_calibration">Calibration</Tip></h2>
+          <label className="profile-row" title="Version 2 is the current engine. Version 1 is how JoshGrade rendered before December 2026 — photos edited back then keep it, and you can pick it on purpose.">
+            <span className="field-label">Process version</span>
+            <select value={settings.process ?? 1} onChange={(e) => update((s) => { s.process = Number(e.target.value); if (s.process >= 2 && !s.profile) s.profile = "camera"; })} aria-label="Process version">
+              <option value={2}>2 (current)</option>
+              <option value={1}>1 (before Dec 2026)</option>
+            </select>
+          </label>
           <Slider label="Shadows tint" tip="c_shtint" value={a.calibration.shadows_tint} onChange={setCal("shadows_tint")} track="linear-gradient(90deg,#4fb35a,#9a9a9a,#c450b8)" />
           <h2 className="sub">Red primary</h2>
           <Slider label="Hue" tip="c_prim" value={a.calibration.red_hue} onChange={setCal("red_hue")} track="linear-gradient(90deg,#e0407a,#e04040,#e0a040)" />

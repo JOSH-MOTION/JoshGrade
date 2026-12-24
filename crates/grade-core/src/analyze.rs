@@ -54,7 +54,7 @@ pub struct Analysis {
     pub stats: Stats,
 }
 
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct Stats {
     pub median_brightness: f32,
     pub clipped_highlights_pct: f32,
@@ -63,6 +63,16 @@ pub struct Stats {
     /// Exposure (EV) the faces need at least, when there are faces.
     #[serde(skip)]
     pub face_ev_floor: Option<f32>,
+    /// Where the faces are (x, y, w, h as fractions of the photo).
+    #[serde(skip)]
+    pub faces: Vec<[f32; 4]>,
+    /// Exposure (EV) the faces want; anything the photo's exposure doesn't give them is added
+    /// locally (process version 2, see facelift).
+    #[serde(skip)]
+    pub face_need_ev: Option<f32>,
+    /// Brightness of the brightest parts of the faces (display 0..1).
+    #[serde(skip)]
+    pub face_bright: Option<f32>,
 }
 
 /// A 0..range histogram for fast percentiles.
@@ -122,6 +132,18 @@ fn self_check(photo: &Photo, a: &mut Analysis) {
     // fixes light, it doesn't recolour. White balance may move only a little unless the camera
     // clearly got it wrong; no extra push on pinks and reds (white dresses, skin).
     let cast_before = before.warmth.map(|w| w.abs() > 12.0).unwrap_or(false) || before.green.map(|g| g.abs() > 8.0).unwrap_or(false);
+    // a cast so strong that almost nothing in the photo still looks grey (tungsten on a
+    // daylight setting, sodium street light): the neutral finder above sees no greys at all,
+    // so trust Auto's own white balance when it wants a big correction
+    let gg0 = a.params.wb_gains;
+    let big = (gg0[0] / gg0[2].max(1e-6)).ln().abs() > 0.3 || (gg0[1] / ((gg0[0] + gg0[2]) * 0.5).max(1e-6)).ln().abs() > 0.2;
+    let cast_before = cast_before || (crate::process::current() >= 2 && big);
+    if crate::process::current() >= 2 && big {
+        a.params.wb_gains = strong_cast_balance(&small, a.params.wb_gains);
+    }
+    if std::env::var_os("JOSHGRADE_DEBUG").is_some() {
+        eprintln!("  wb: gains {:?} warmth {:?} green {:?} cast {}", gg0, before.warmth, before.green, cast_before);
+    }
     if !cast_before {
         let g = a.params.wb_gains;
         let gg = g[1].max(1e-6);
@@ -133,7 +155,7 @@ fn self_check(photo: &Photo, a: &mut Analysis) {
     for k in [0usize, 7] {
         a.params.hsl_sat[k] = a.params.hsl_sat[k].min(1.0);
     }
-    for _ in 0..10 {
+    for _ in 0..(if crate::process::current() >= 2 { 10 } else { 6 }) {
         let g = crate::grade::Grade::with_adjust(&a.params, &look, &crate::adjust::Adjust::default(), 1.0);
         let m = crate::report::measure(&g.apply_exact(&small));
         let mut changed = false;
@@ -154,7 +176,7 @@ fn self_check(photo: &Photo, a: &mut Analysis) {
         }
         // highlight texture (white dress lace, clouds, the backdrop's folds): lifting a dark face
         // must not flatten everything bright. Compare fine detail in the bright parts.
-        let hd = highlight_texture_ratio(&small, &g.apply_exact(&small));
+        let hd = if crate::process::current() >= 2 { highlight_texture_ratio(&small, &g.apply_exact(&small)) } else { 1.0 };
         if std::env::var("JOSHGRADE_DEBUG").is_ok() {
             eprintln!("self-check: hl texture {hd:.2} knee {:.2} ev {:.2} white {:.2} contrast {:.2} shadows {:.2} blown {:.2}", a.params.highlight_knee, a.params.exposure_ev, a.params.white, a.params.contrast, a.params.shadows, m.blown);
         }
@@ -181,7 +203,8 @@ fn self_check(photo: &Photo, a: &mut Analysis) {
         }
         // white balance: whites must stay white. If the grade tinted the things that should be
         // neutral more than the camera did, move back toward the camera's own white balance
-        if let (Some(aw), Some(ag), Some(bw), Some(bg)) = (m.warmth, m.green, before.warmth, before.green) {
+        // (not after a strong-cast correction: there the camera's colours were the problem)
+        if let (false, Some(aw), Some(ag), Some(bw), Some(bg)) = (crate::process::current() >= 2 && big, m.warmth, m.green, before.warmth, before.green) {
             let tint_after = (aw.abs() - 6.0).max(0.0) + (ag.abs() - 5.0).max(0.0);
             let tint_before = (bw.abs() - 6.0).max(0.0) + (bg.abs() - 5.0).max(0.0);
             // and no warmer / cooler / pinker than the camera saw it by more than a little
@@ -389,8 +412,10 @@ pub fn analyze_rules(photo: &Photo) -> Analysis {
     // left in shadow against a bright background. Faces come from the face finder (colour
     // alone mistakes wood, gold and sand for skin, and misses dark skin).
     let mut face_ev_floor: Option<f32> = None;
+    let mut face_need_ev: Option<f32> = None;
+    let mut face_bright: Option<f32> = None;
+    let faces = crate::retouch::face_boxes(photo);
     {
-        let faces = crate::retouch::face_boxes(photo);
         let mut hs = Hist::new(1.5);
         let mut cnt = 0usize;
         let (w, h) = (photo.width as usize, photo.height as usize);
@@ -421,12 +446,23 @@ pub fn analyze_rules(photo: &Photo) -> Analysis {
                 notes.push("Kept faces bright (exposure set for the people, not the background)".into());
             }
             let mut floor = ev_keep;
+            face_bright = Some(hs.pct(0.9));
             if face < 0.28 {
                 let lift = ((to_linear(0.32) / to_linear(face)).log2() * 0.7).min(1.0);
-                floor = floor.max(lift);
-                if lift > ev {
-                    ev = lift;
-                    notes.push("Brightened faces in shadow".into());
+                if crate::process::current() >= 2 {
+                    // a local lift can't blow the dress, so faces deep in shadow may get more
+                    let lift = ((to_linear(0.32) / to_linear(face)).log2() * 0.8).min(1.5);
+                    // light the faces locally; the scene keeps the exposure it needs
+                    if lift > ev + 0.05 {
+                        face_need_ev = Some(lift);
+                        notes.push("Brightened the faces locally — the dress and background keep their exposure".into());
+                    }
+                } else {
+                    floor = floor.max(lift);
+                    if lift > ev {
+                        ev = lift;
+                        notes.push("Brightened faces in shadow".into());
+                    }
                 }
             }
             face_ev_floor = Some(floor);
@@ -629,6 +665,9 @@ pub fn analyze_rules(photo: &Photo) -> Analysis {
             skin_pct: skin * 100.0,
             mean_saturation: mean_sat,
             face_ev_floor,
+            faces: if face_ev_floor.is_some() { faces } else { Vec::new() },
+            face_need_ev,
+            face_bright,
         },
     }
 }
@@ -661,4 +700,79 @@ fn highlight_texture_ratio(orig: &Photo, graded: &Photo) -> f32 {
     } else {
         (b / a) as f32
     }
+}
+
+/// White balance for a strong colour cast: look for the things that should be grey (walls,
+/// white clothes, paper, grey sky) *after* removing the cast found so far, and repeat until
+/// they are grey. A one-shot grey search can't do this — under tungsten light nothing in the
+/// picture looks grey to begin with. Skin-like colours and very dark/bright pixels are ignored.
+fn strong_cast_balance(p: &Photo, start: [f32; 3]) -> [f32; 3] {
+    let lin: Vec<[f32; 3]> = p.data.iter().step_by(3).map(|c| c.map(to_linear)).collect();
+    // 1. coarse: which correction makes the most of the photo look grey?
+    let coarse: Vec<[f32; 3]> = lin.iter().step_by(4).copied().filter(|c| (0.02..0.9).contains(&c[0].max(c[1]).max(c[2]))).collect();
+    let greys = |g: [f32; 3]| -> f64 {
+        coarse
+            .iter()
+            .map(|c| {
+                let q = [c[0] * g[0], c[1] * g[1], c[2] * g[2]];
+                let mx = q[0].max(q[1]).max(q[2]);
+                let s = (mx - q[0].min(q[1]).min(q[2])) / mx.max(1e-6);
+                if s < 0.12 { (1.0 - s / 0.12) as f64 } else { 0.0 }
+            })
+            .sum()
+    };
+    let mut best = (greys(start), start);
+    for ti in -24..=24 {
+        for ui in -5..=5 {
+            let (t, u) = (ti as f32 * 0.05, ui as f32 * 0.05);
+            let g = [t.exp(), u.exp(), (-t).exp()];
+            let v = greys(g);
+            if v > best.0 {
+                best = (v, g);
+            }
+        }
+    }
+    // 2. fine: make what is now near-grey exactly grey
+    let mut g = best.1;
+    for _ in 0..8 {
+        let (mut r, mut gg, mut b, mut w) = (0f64, 0f64, 0f64, 0f64);
+        for c in &lin {
+            let q = [c[0] * g[0], c[1] * g[1], c[2] * g[2]];
+            let mx = q[0].max(q[1]).max(q[2]);
+            let mn = q[0].min(q[1]).min(q[2]);
+            if !(0.02..0.9).contains(&mx) {
+                continue;
+            }
+            let s = (mx - mn) / mx;
+            if s > 0.35 {
+                continue;
+            }
+            let d = q.map(to_display);
+            if crate::color::skin_weight(d) > 0.3 {
+                continue;
+            }
+            let wt = (1.0 - s / 0.35) as f64;
+            r += q[0] as f64 * wt;
+            gg += q[1] as f64 * wt;
+            b += q[2] as f64 * wt;
+            w += wt;
+        }
+        if w < 50.0 {
+            break;
+        }
+        let (r, gg, b) = (r / w, gg / w, b / w);
+        let m = (r + gg + b) / 3.0;
+        let k = [(m / r) as f32, (m / gg) as f32, (m / b) as f32];
+        g = [g[0] * k[0], g[1] * k[1], g[2] * k[2]];
+        if k.iter().all(|v| (v - 1.0).abs() < 0.005) {
+            break;
+        }
+    }
+    // keep green at 1 and the correction within what light sources really do
+    let n = g[1].max(1e-6);
+    let g = [(g[0] / n).clamp(0.3, 3.0), 1.0, (g[2] / n).clamp(0.3, 3.0)];
+    if std::env::var_os("JOSHGRADE_DEBUG").is_some() {
+        eprintln!("  strong cast: gains {:?} -> {:?}", start, g);
+    }
+    g
 }

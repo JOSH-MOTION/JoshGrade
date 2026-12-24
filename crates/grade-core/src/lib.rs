@@ -23,6 +23,8 @@ pub mod lut;
 pub mod output;
 pub mod raw2;
 pub mod matching;
+pub mod process;
+pub mod facelift;
 pub mod spots;
 pub mod masks;
 pub mod report;
@@ -79,7 +81,7 @@ pub struct SaveResult {
 pub fn grade_with(analysis: &Analysis, settings: &Settings) -> Result<Grade, Error> {
     let look = find_look(&settings.look).ok_or_else(|| Error::UnknownLook(settings.look.clone()))?;
     let auto = if settings.auto { analysis.params } else { AutoParams::identity() };
-    Ok(Grade::with_adjust(&auto, &look.params, &settings.adjust, settings.strength).with_curves(&settings.curves))
+    Ok(process::with_process(settings.process, || Grade::with_adjust(&auto, &look.params, &settings.adjust, settings.strength)).with_curves(&settings.curves))
 }
 
 /// White balance picker: the Temperature and Tint slider values that make the spot at
@@ -144,6 +146,10 @@ pub fn save_graded(input: &Path, output: &Path, settings: &Settings, format: Out
 
 /// Like [`save_graded`], with export options (resize, output sharpening, watermark, quality).
 pub fn save_graded_with(input: &Path, output: &Path, settings: &Settings, format: OutputFormat, opts: &output::ExportOptions, write_lut: bool) -> Result<SaveResult, Error> {
+    process::with_process(settings.process, || process::with_profile(if settings.process < 2 { "camera" } else { &settings.profile }, || save_graded_pv(input, output, settings, format, opts, write_lut)))
+}
+
+fn save_graded_pv(input: &Path, output: &Path, settings: &Settings, format: OutputFormat, opts: &output::ExportOptions, write_lut: bool) -> Result<SaveResult, Error> {
     let quality = opts.quality.clamp(1, 100);
     // Pixels are always saved upright (EXIF is copied with its orientation reset).
     let (mut img, orientation) = decode::load_dynamic(input)?;
@@ -174,6 +180,7 @@ pub fn save_graded_with(input: &Path, output: &Path, settings: &Settings, format
         None
     };
     drop(small);
+    let full = facelift::apply(&full, &analysis, settings, &masks::View::whole(&full)).into_owned();
     let graded = grade.apply_exact(&full);
     let graded = masks::apply(&graded, &settings.masks, seg.as_ref(), &masks::View::whole(&graded));
     let graded = finish(&graded, settings);

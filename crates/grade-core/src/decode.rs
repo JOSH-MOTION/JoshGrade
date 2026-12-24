@@ -225,7 +225,7 @@ fn load_raw_scaled(path: &Path, max_dim: Option<u32>) -> Result<(DynamicImage, O
     // keeping full float precision and highlight headroom).
     // Process version 2 (default): our own white balance, colour matrix and highlight
     // reconstruction on unclipped data (see raw2). Version 1 (JOSHGRADE_PV1=1) is the old path.
-    let pv2 = std::env::var_os("JOSHGRADE_PV1").is_none();
+    let pv2 = std::env::var_os("JOSHGRADE_PV1").is_none() && crate::process::current() >= 2;
     let pv2_out = if pv2 {
         let develop = RawDevelop::new_with(&[ProcessingStep::Rescale, ProcessingStep::Demosaic, ProcessingStep::FujiRotate, ProcessingStep::CropActiveArea, ProcessingStep::CropDefault]);
         match develop.develop_intermediate(&rawimage) {
@@ -278,7 +278,9 @@ fn load_raw_scaled(path: &Path, max_dim: Option<u32>) -> Result<(DynamicImage, O
     // Look like the camera: fit the camera's own rendering (its embedded JPEG) and apply it
     // to the RAW data, so colours and brightness match what you saw on the back of the
     // camera — with the RAW's extra highlight and shadow detail.
-    if std::env::var_os("JOSHGRADE_FLAT_RAW").is_none() {
+    if pv2 && !crate::process::camera_match() && std::env::var_os("JOSHGRADE_FLAT_RAW").is_none() {
+        crate::camera::CameraLook::joshgrade_standard().apply(&mut flat, w, h);
+    } else if std::env::var_os("JOSHGRADE_FLAT_RAW").is_none() {
         let preview = (|| {
             let src = RawSource::new(path).ok()?;
             let decoder = rawler::get_decoder(&src).ok()?;
@@ -296,6 +298,9 @@ fn load_raw_scaled(path: &Path, max_dim: Option<u32>) -> Result<(DynamicImage, O
         let fitted = preview.and_then(|p| crate::camera::fit(&flat, w, h, &p));
         if dbg {
             eprintln!("  camera look fitted: {}", fitted.is_some());
+        }
+        if let (Some(f), Some(_)) = (&fitted, std::env::var_os("JOSHGRADE_DUMP_LOOK")) {
+            eprintln!("LOOK {}", f.dump());
         }
         let m = fitted.unwrap_or_else(crate::camera::CameraLook::standard);
         m.apply(&mut flat, w, h);

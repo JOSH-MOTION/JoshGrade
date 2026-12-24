@@ -126,7 +126,7 @@ def main():
                     break
     subprocess.run([a.bin, out, str(a.long)] + raws, check=True)
     refs = sorted(d for d in os.listdir(os.path.join(B, "refs")) if os.path.isdir(os.path.join(B, "refs", d)))
-    cands = ["jg_asshot", "jg_auto"]
+    cands = ["jg_std_asshot", "jg_std_auto", "jg_cam_asshot", "jg_cam_auto"]
     rows, scores = [], []
     for r in raws:
         stem = os.path.splitext(os.path.basename(r))[0]

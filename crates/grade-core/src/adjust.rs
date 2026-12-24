@@ -105,11 +105,20 @@ pub struct Settings {
     pub lens: crate::lens::Lens,
     /// Spot removal and red eye.
     pub spots: Vec<crate::spots::Spot>,
+    /// Which version of the photo engine renders this photo. Edits saved before version 2
+    /// existed have no value here and keep rendering exactly as they did (version 1); new photos
+    /// use the current engine. A photographer can switch either way on purpose.
+    #[serde(default = "crate::process::legacy")]
+    pub process: u8,
+    /// RAW colour profile (process version 2): "standard" (JoshGrade Standard) or "camera"
+    /// (Camera Match). See crate::process::PROFILES.
+    #[serde(default = "crate::process::legacy_profile")]
+    pub profile: String,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Settings { auto: true, look: "natural".into(), strength: 1.0, adjust: Adjust::default(), retouch: Default::default(), crop: Default::default(), curves: Default::default(), detail: Default::default(), masks: vec![], lens: Default::default(), spots: vec![] }
+        Settings { auto: true, look: "natural".into(), strength: 1.0, adjust: Adjust::default(), retouch: Default::default(), crop: Default::default(), curves: Default::default(), detail: Default::default(), masks: vec![], lens: Default::default(), spots: vec![], process: crate::process::CURRENT, profile: "camera".into() }
     }
 }
 

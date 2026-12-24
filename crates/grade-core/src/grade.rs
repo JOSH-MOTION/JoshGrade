@@ -24,6 +24,8 @@ pub struct Grade {
     band_lum: [f32; 8],
     band_hue: [f32; 8],
     any_mix: bool,
+    /// process version (see crate::process)
+    pv: u8,
     any_hue: bool,
     sh_tint: Rgb,
     hl_tint: Rgb,
@@ -46,6 +48,7 @@ impl Grade {
     }
 
     pub fn with_adjust(auto: &AutoParams, look: &LookParams, adj: &Adjust, strength: f32) -> Self {
+        let pv = crate::process::current();
         let ev = auto.exposure_ev + look.ev + adj.ev();
         let e = 2f32.powf(ev);
         let temp = look.temp + adj.temp_amt();
@@ -78,8 +81,12 @@ impl Grade {
                     // 4. contrast S-curve pivoting on mid-grey. The bend is put in the midtones and
                     // the curve runs back to full steepness at black and at white, so adding
                     // contrast never flattens the texture of white dresses or deep shadows.
-                    let xc = x.min(1.0);
-                    x += contrast * 4.0 * if xc >= 0.5 { (xc - 0.5) * (1.0 - xc) * (1.0 - xc) } else { -(0.5 - xc) * xc * xc } * 1.35;
+                    if pv >= 2 {
+                        let xc = x.min(1.0);
+                        x += contrast * 4.0 * if xc >= 0.5 { (xc - 0.5) * (1.0 - xc) * (1.0 - xc) } else { -(0.5 - xc) * xc * xc } * 1.35;
+                    } else {
+                        x += contrast * 4.0 * (x - x * x) * (x - 0.5);
+                    }
                     // 5. whites / blacks: move the ends of the range
                     x += whites * 1.6 * x.powi(4) + blacks * 1.6 * (1.0 - x).powi(4);
                     // 6. parametric curve regions (Highlights, Lights, Darks, Shadows)
@@ -109,7 +116,10 @@ impl Grade {
         let curve = curve
             .into_iter()
             .map(|x| {
-                let x = if x > knee {
+                let x = if pv < 2 {
+                    // version 1: tanh roll-off
+                    if x > knee { knee + (1.0 - knee) * ((x - knee) / (1.0 - knee)).tanh() } else { x }
+                } else if x > knee {
                     let t = ((x - knee) / (xm - knee).max(1e-4)).min(1.0);
                     knee + (1.0 - knee) * (p * t / (1.0 + (p - 1.0) * t))
                 } else {
@@ -140,6 +150,7 @@ impl Grade {
             band_lum,
             band_hue,
             any_hue: band_hue.iter().any(|h| h.abs() > 0.01),
+            pv,
             any_mix: band_sat.iter().any(|v| (v - 1.0).abs() > 1e-3) || band_lum.iter().any(|v| v.abs() > 1e-3),
             sh_tint: tint_vector(look.sh_hue).map(|v| v * look.sh_amt),
             hl_tint: tint_vector(look.hl_hue).map(|v| v * look.hl_amt),
@@ -206,7 +217,11 @@ impl Grade {
             // Colour mixer (auto fixes for over-strong colours + your HSL sliders), done in
             // OKLCh: a hue change keeps brightness, a saturation change keeps hue and
             // brightness, and the bands follow how people see colour (not HSV's uneven wheel).
-            if s > 0.0 && (self.any_mix || self.any_hue) {
+            if self.pv < 2 {
+                if s > 0.0 {
+                    c = self.mix_hsv(c, s);
+                }
+            } else if s > 0.0 && (self.any_mix || self.any_hue) {
                 c = self.mix_oklch(c);
             }
             // Vibrance + saturation + creative green desaturation, protecting skin.
@@ -270,7 +285,7 @@ impl Grade {
             }
         }
 
-        if !self.mono {
+        if !self.mono && self.pv >= 2 {
             c = protect_skin(inp, c);
         }
         if let Some(t) = &self.user {
@@ -455,6 +470,29 @@ mod skin_tests {
 }
 
 impl Grade {
+    /// Version 1 colour mixer (HSV bands), kept so old edits look the same.
+    fn mix_hsv(&self, mut c: Rgb, s: f32) -> Rgb {
+        let w = band_weights(hue(c));
+        let (mut bs, mut bl, mut bh) = (0.0, 0.0, 0.0);
+        for i in 0..8 {
+            if w[i] > 0.0 {
+                bs += w[i] * self.band_sat[i];
+                bl += w[i] * self.band_lum[i];
+                bh += w[i] * self.band_hue[i];
+            }
+        }
+        if self.any_hue && bh.abs() > 0.01 {
+            let hsv = rgb_to_hsv(c);
+            c = hsv_to_rgb(hsv[0] + bh * s.min(0.4) * 2.5, hsv[1], hsv[2]);
+        }
+        let y = luma(c);
+        let sw = (s * 3.0).min(1.0);
+        let f = 1.0 + (bs - 1.0) * sw;
+        c = c.map(|v| y + (v - y) * f);
+        let lf = 1.0 + bl * sw;
+        c.map(|v| v * lf)
+    }
+
     fn mix_oklch(&self, c: Rgb) -> Rgb {
         let o = crate::color::oklab(c.map(|v| v.clamp(0.0, 1.0)));
         let ch = (o[1] * o[1] + o[2] * o[2]).sqrt();

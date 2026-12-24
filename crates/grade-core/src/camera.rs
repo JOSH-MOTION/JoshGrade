@@ -15,6 +15,9 @@ const N: usize = 128;
 /// Curve input range (display-encoded; RAW values above 1 are highlight headroom).
 const XMAX: f32 = 1.6;
 
+/// JoshGrade Standard's fixed base curve (N+1 points on 0..XMAX).
+const STANDARD_CURVE: [f32; N + 1] = [0.0000, 0.0302, 0.0385, 0.0476, 0.0581, 0.0698, 0.0830, 0.0981, 0.1151, 0.1329, 0.1516, 0.1713, 0.1922, 0.2140, 0.2370, 0.2605, 0.2839, 0.3077, 0.3321, 0.3567, 0.3817, 0.4068, 0.4316, 0.4567, 0.4816, 0.5057, 0.5296, 0.5529, 0.5754, 0.5969, 0.6177, 0.6383, 0.6585, 0.6784, 0.6973, 0.7149, 0.7314, 0.7471, 0.7615, 0.7753, 0.7886, 0.8006, 0.8120, 0.8229, 0.8334, 0.8436, 0.8533, 0.8620, 0.8701, 0.8779, 0.8858, 0.8933, 0.9004, 0.9070, 0.9129, 0.9185, 0.9240, 0.9292, 0.9342, 0.9389, 0.9432, 0.9472, 0.9508, 0.9542, 0.9573, 0.9600, 0.9626, 0.9650, 0.9672, 0.9691, 0.9709, 0.9724, 0.9738, 0.9748, 0.9757, 0.9763, 0.9770, 0.9777, 0.9784, 0.9791, 0.9797, 0.9803, 0.9808, 0.9812, 0.9817, 0.9821, 0.9826, 0.9830, 0.9835, 0.9839, 0.9843, 0.9847, 0.9851, 0.9855, 0.9860, 0.9864, 0.9868, 0.9872, 0.9876, 0.9880, 0.9884, 0.9888, 0.9893, 0.9897, 0.9901, 0.9905, 0.9909, 0.9913, 0.9917, 0.9922, 0.9926, 0.9930, 0.9934, 0.9938, 0.9942, 0.9946, 0.9950, 0.9955, 0.9959, 0.9963, 0.9967, 0.9971, 0.9975, 0.9979, 0.9982, 0.9985, 0.9988, 0.9990, 1.0000];
+
 #[derive(Debug, Clone)]
 pub struct CameraLook {
     /// Output brightness for N+1 evenly spaced input brightnesses on 0..XMAX.
@@ -30,6 +33,9 @@ pub struct CameraLook {
     /// scale, in OKLCh. This is what makes skin, sky and foliage come out the camera's way;
     /// a 3×3 matrix alone can't. Empty = none.
     hsm: Vec<[f32; 2]>,
+    /// Roll bright colours toward white channel by channel (JoshGrade Standard), instead of
+    /// scaling them and clipping — keeps hue in the highlights and avoids peach/cyan blotches.
+    soft_highlights: bool,
 }
 
 const GW: usize = 16;
@@ -57,7 +63,24 @@ impl CameraLook {
             .collect();
         let s = 1.18; // saturation
         let (a, b) = ((1.0 + 2.0 * s) / 3.0, (1.0 - s) / 3.0);
-        CameraLook { curve, m: [[a, b, b], [b, a, b], [b, b, a]], gain: Vec::new(), hsm: Vec::new() }
+        CameraLook { curve, m: [[a, b, b], [b, a, b], [b, b, a]], gain: Vec::new(), hsm: Vec::new(), soft_highlights: false }
+    }
+
+    /// The fitted curve, matrix and hue/chroma table as JSON (for building fixed profiles).
+    pub fn dump(&self) -> String {
+        format!("{{\"curve\":{:?},\"m\":{:?},\"hsm\":{:?}}}", self.curve, self.m, self.hsm)
+    }
+
+    /// JoshGrade Standard: one fixed rendering for every photo and every camera. Colour comes
+    /// only from the camera maker's colour matrices (colorimetric, see raw2) — nothing is
+    /// learned from the in-camera JPEG, so there is no Picture Style, no Auto Lighting
+    /// Optimizer and no per-photo variation. The tone curve is a smooth, fixed base curve
+    /// (typical camera brightness for RAW data), with a light, even lift in colourfulness.
+    pub fn joshgrade_standard() -> Self {
+        let curve: Vec<f32> = STANDARD_CURVE.to_vec();
+        let s = 1.08;
+        let (a, b) = ((1.0 + 2.0 * s) / 3.0, (1.0 - s) / 3.0);
+        CameraLook { curve, m: [[a, b, b], [b, a, b], [b, b, a]], gain: Vec::new(), hsm: Vec::new(), soft_highlights: true }
     }
 
     fn curve_at(&self, x: f32) -> f32 {
@@ -77,7 +100,21 @@ impl CameraLook {
     fn map_g(&self, p: [f32; 3], g: f32) -> [f32; 3] {
         let y = luma(p).max(0.0);
         let k = if y > 1e-5 { self.curve_at(y * g) / y } else { g };
-        let q = p.map(|v| v.max(0.0) * k);
+        let mut q = p.map(|v| v.max(0.0) * k);
+        if self.soft_highlights {
+            // from the upper mids up, blend into a per-channel curve: brights converge on
+            // white smoothly with their hue kept, nothing clips on one channel first
+            let yo = y * k;
+            let t = ((yo - 0.55) / 0.4).clamp(0.0, 1.0);
+            let t = t * t * (3.0 - 2.0 * t);
+            if t > 0.0 {
+                let pc = p.map(|v| self.curve_at(v.max(0.0) * g));
+                // keep the same brightness as the ratio-preserving result
+                let ypc = luma(pc).max(1e-5);
+                let pc = pc.map(|v| v * (yo / ypc).min(1.0 / pc.iter().cloned().fold(1e-5, f32::max)));
+                q = [0, 1, 2].map(|i| q[i] * (1.0 - t) + pc[i] * t);
+            }
+        }
         let m = &self.m;
         [0, 1, 2].map(|r| (m[r][0] * q[0] + m[r][1] * q[1] + m[r][2] * q[2]).clamp(0.0, 1.0))
     }
@@ -256,7 +293,7 @@ pub fn fit(flat: &[f32], w: usize, h: usize, preview: &DynamicImage) -> Option<C
     for i in 1..N {
         curve[i] = (c2[i - 1] + 2.0 * c2[i] + c2[i + 1]) / 4.0;
     }
-    let mut look = CameraLook { curve, m: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], gain: Vec::new(), hsm: Vec::new() };
+    let mut look = CameraLook { curve, m: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], gain: Vec::new(), hsm: Vec::new(), soft_highlights: false };
 
     // 2. colour: least-squares 3×3 matrix from curve-mapped RAW to the camera's colours
     let mut ata = [[0f64; 3]; 3];
@@ -390,6 +427,9 @@ pub fn fit(flat: &[f32], w: usize, h: usize, preview: &DynamicImage) -> Option<C
     let with_gain = CameraLook { gain: grid.iter().map(|s| 2f32.powf((s - mean).clamp(-0.8, 0.8))).collect(), ..look.clone() };
     // keep it only if it really brings us closer to the camera
     let best = if err_of(&with_gain) < base_err * 0.97 { with_gain } else { look };
+    if crate::process::current() < 2 {
+        return Some(best);
+    }
     Some(fit_character(best, &raw, &jpg, sw, sh))
 }
 

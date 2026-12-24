@@ -198,7 +198,16 @@ fn png_url(img: &image::RgbaImage) -> Result<String, String> {
 /// Each holds about 25–70 MB (more with retouch or AI masks).
 const CACHE_PHOTOS: usize = 5;
 
-fn cached(state: &AppState, path: &str) -> Result<Arc<Entry>, String> {
+fn cached(state: &AppState, path: &str, pv: u8, profile: &str) -> Result<Arc<Entry>, String> {
+    // version 1 always followed the camera's JPEG
+    let profile = if pv < 2 { "camera" } else { profile };
+    grade_core::process::with_process(pv, || grade_core::process::with_profile(profile, || cached_pv(state, path, pv, profile)))
+}
+
+/// One cache slot per photo and process version (old edits decode the way they always did).
+fn cached_pv(state: &AppState, file: &str, pv: u8, profile: &str) -> Result<Arc<Entry>, String> {
+    let key = format!("{file}\u{0}{pv}{profile}");
+    let path = key.as_str();
     if let Some(v) = state.cache.lock().unwrap().get(path) {
         let mut o = state.order.lock().unwrap();
         o.retain(|p| p != path);
@@ -206,7 +215,7 @@ fn cached(state: &AppState, path: &str) -> Result<Arc<Entry>, String> {
         return Ok(v.clone());
     }
     // decoded straight to screen size (RAW: shrunk before the slow colour steps)
-    let (photo, full_dims) = decode::load_preview(Path::new(path), grade_core::ANALYSIS_SIZE).map_err(|e| e.to_string())?;
+    let (photo, full_dims) = decode::load_preview(Path::new(file), grade_core::ANALYSIS_SIZE).map_err(|e| e.to_string())?;
     let analysis = grade_core::analyze(&photo);
     let before_url = jpeg_url(&photo, 88)?;
     let before_scopes = scopes::compute(&photo);
@@ -241,7 +250,7 @@ async fn prefetch(state: St<'_>, paths: Vec<String>) -> Result<(), String> {
     let st = Arc::clone(&state);
     blocking(move || {
         for p in paths.iter().take(2) {
-            let _ = cached(&st, p);
+            let _ = cached(&st, p, grade_core::process::CURRENT, "camera");
         }
         Ok(())
     })
@@ -284,11 +293,11 @@ async fn preview(state: St<'_>, path: String, settings: Settings, with_before: b
         // the full-resolution zoom copy is big (hundreds of MB): let it go once another photo is shown
         {
             let mut f = st.full.lock().unwrap();
-            if f.as_ref().is_some_and(|(p, _, _)| *p != path) {
+            if f.as_ref().is_some_and(|(p, _, _)| *p != format!("{path}\u{0}{}{}", settings.process, settings.profile)) {
                 *f = None;
             }
         }
-        let e = cached(&st, &path)?;
+        let e = cached(&st, &path, settings.process, &settings.profile)?;
         let grade = grade_core::grade_with(&e.analysis, &settings).map_err(|e| e.to_string())?;
         let cr = settings.crop;
         let turned = cr.rot90 % 4 != 0 || cr.flip_h;
@@ -298,8 +307,9 @@ async fn preview(state: St<'_>, path: String, settings: Settings, with_before: b
         let (base, retouch) = if draft { (None, None) } else { e.base(&settings.retouch)? };
         let src: &Photo = if draft { e.small() } else { base.as_deref().unwrap_or(&e.photo) };
         let lensed = e.lensed(src, &settings.lens);
-        let after = if settings.spots.is_empty() { grade.apply(&lensed) } else { grade.apply(&grade_core::spots::apply_whole(&lensed, &settings.spots)) };
-        drop(lensed);
+        let spotted = if settings.spots.is_empty() { lensed } else { std::borrow::Cow::Owned(grade_core::spots::apply_whole(&lensed, &settings.spots)) };
+        let after = grade.apply(&grade_core::facelift::apply(&spotted, &e.analysis, &settings, &masks::View::whole(&spotted)));
+        drop(spotted);
         let seg = if !draft && masks::active(&settings.masks) { e.segments(&settings.masks, &settings.lens)? } else { None };
         let after = if draft { after } else { masks::apply(&after, &settings.masks, seg.as_deref(), &masks::View::whole(&after)) };
         // detail at preview scale (sharpening only shows at 100% zoom, like Lightroom)
@@ -339,11 +349,12 @@ async fn preview(state: St<'_>, path: String, settings: Settings, with_before: b
 async fn gpu_base(state: St<'_>, path: String, settings: Settings) -> Result<String, String> {
     let st = Arc::clone(&state);
     blocking(move || {
-        let e = cached(&st, &path)?;
+        let e = cached(&st, &path, settings.process, &settings.profile)?;
         let (base, _) = e.base(&settings.retouch)?;
         let src: &Photo = base.as_deref().unwrap_or(&e.photo);
         let lensed = e.lensed(src, &settings.lens);
         let p = if settings.spots.is_empty() { lensed.into_owned() } else { grade_core::spots::apply_whole(&lensed, &settings.spots) };
+        let p = grade_core::facelift::apply(&p, &e.analysis, &settings, &masks::View::whole(&p)).into_owned();
         let cr = settings.crop;
         let p = geometry::turn(&p, cr.rot90, cr.flip_h);
         jpeg_url(&p, 94)
@@ -356,7 +367,7 @@ async fn gpu_base(state: St<'_>, path: String, settings: Settings) -> Result<Str
 async fn grade_lut(state: St<'_>, path: String, settings: Settings) -> Result<String, String> {
     let st = Arc::clone(&state);
     blocking(move || {
-        let e = cached(&st, &path)?;
+        let e = cached(&st, &path, settings.process, &settings.profile)?;
         let grade = grade_core::grade_with(&e.analysis, &settings).map_err(|e| e.to_string())?;
         let lut = grade.bake(33);
         let bytes: Vec<u8> = lut.iter().flat_map(|c| c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)).collect();
@@ -371,7 +382,10 @@ async fn grade_lut(state: St<'_>, path: String, settings: Settings) -> Result<St
 async fn preview_region(state: St<'_>, path: String, settings: Settings, region: [f32; 4], max_px: u32, before: bool) -> Result<String, String> {
     let st = Arc::clone(&state);
     blocking(move || {
-        let e = cached(&st, &path)?;
+        let e = cached(&st, &path, settings.process, &settings.profile)?;
+        let file = path.clone();
+        // the zoom copy is kept per process version too
+        let path = format!("{path}\u{0}{}{}", settings.process, settings.profile);
         let r = if before { RetouchSettings::default() } else { settings.retouch };
         // full-resolution (retouched) base, cached for the photo being zoomed
         let base = {
@@ -380,7 +394,8 @@ async fn preview_region(state: St<'_>, path: String, settings: Settings, region:
                 Some(b) => b,
                 None => {
                     *st.full.lock().unwrap() = None; // free the old one first
-                    let mut full = decode::load(Path::new(&path), None, true).map_err(|e| e.to_string())?;
+                    let prof = if settings.process < 2 { "camera" } else { settings.profile.as_str() };
+                    let mut full = grade_core::process::with_process(settings.process, || grade_core::process::with_profile(prof, || decode::load(Path::new(&file), None, true))).map_err(|e| e.to_string())?;
                     if r.active() {
                         let faces = retouch::find_faces(&e.photo).map_err(|e| e.to_string())?;
                         full = retouch::apply(&full, &faces, &r);
@@ -432,7 +447,9 @@ async fn preview_region(state: St<'_>, path: String, settings: Settings, region:
             let grade = grade_core::grade_with(&e.analysis, &settings).map_err(|e| e.to_string())?;
             let seg = if masks::active(&settings.masks) { e.segments(&settings.masks, &settings.lens)? } else { None };
             let view = masks::View { full_w: bw, full_h: bh, x0: px0 as f32, y0: py0 as f32, step: 1.0 };
-            let graded = masks::apply(&grade.apply(&piece), &settings.masks, seg.as_deref(), &view);
+            let lifted = grade_core::facelift::apply(&piece, &e.analysis, &settings, &view);
+            let graded = masks::apply(&grade.apply(&lifted), &settings.masks, seg.as_deref(), &view);
+            drop(lifted);
             piece = grade_core::detail::apply(&graded, &settings.detail, 1.0);
         }
         let mut piece = geometry::turn(&piece, cr.rot90, cr.flip_h);
@@ -466,13 +483,14 @@ struct LookThumb {
 async fn look_thumbs(state: St<'_>, path: String, settings: Settings) -> Result<Vec<LookThumb>, String> {
     let st = Arc::clone(&state);
     blocking(move || {
-        let e = cached(&st, &path)?;
+        let e = cached(&st, &path, settings.process, &settings.profile)?;
         let small = shrink(&e.photo, 260);
+        let small = grade_core::facelift::apply(&small, &e.analysis, &settings, &masks::View::whole(&small)).into_owned();
         grade_core::all_looks()
             .into_iter()
             .map(|l| {
                 let auto = if settings.auto { e.analysis.params } else { grade_core::AutoParams::identity() };
-                let g = Grade::with_adjust(&auto, &l.params, &settings.adjust, settings.strength);
+                let g = grade_core::process::with_process(settings.process, || Grade::with_adjust(&auto, &l.params, &settings.adjust, settings.strength));
                 Ok(LookThumb { id: l.id.into(), image: jpeg_url(&g.apply(&small), 80)? })
             })
             .collect()
@@ -508,7 +526,7 @@ fn shrink(p: &Photo, max: u32) -> Photo {
 async fn export_lut(state: St<'_>, path: String, settings: Settings, dest: String) -> Result<String, String> {
     let st = Arc::clone(&state);
     blocking(move || {
-        let e = cached(&st, &path)?;
+        let e = cached(&st, &path, settings.process, &settings.profile)?;
         let grade = grade_core::grade_with(&e.analysis, &settings).map_err(|e| e.to_string())?;
         let stem = Path::new(&path).file_stem().and_then(|s| s.to_str()).unwrap_or("photo").to_string();
         std::fs::write(&dest, lut::cube_string(&grade, 33, &format!("{stem} - {}", settings.look))).map_err(|e| e.to_string())?;
@@ -607,7 +625,7 @@ async fn save_batch(app: tauri::AppHandle, state: St<'_>, req: BatchRequest) -> 
 async fn auto_level(state: St<'_>, path: String, settings: Settings) -> Result<Option<f32>, String> {
     let st = Arc::clone(&state);
     blocking(move || {
-        let e = cached(&st, &path)?;
+        let e = cached(&st, &path, settings.process, &settings.profile)?;
         let shown = e.lensed(&e.photo, &settings.lens);
         let shown = geometry::turn(&shown, settings.crop.rot90, settings.crop.flip_h);
         Ok(grade_core::lens::auto_level(&shown))
@@ -621,7 +639,7 @@ async fn auto_level(state: St<'_>, path: String, settings: Settings) -> Result<O
 async fn spot_source(state: St<'_>, path: String, settings: Settings, x: f32, y: f32, r: f32) -> Result<(f32, f32), String> {
     let st = Arc::clone(&state);
     blocking(move || {
-        let e = cached(&st, &path)?;
+        let e = cached(&st, &path, settings.process, &settings.profile)?;
         let shown = e.lensed(&e.photo, &settings.lens);
         let shown = grade_core::spots::apply_whole(&shown, &settings.spots);
         Ok(grade_core::spots::find_source(&shown, x, y, r))
@@ -635,7 +653,7 @@ async fn spot_source(state: St<'_>, path: String, settings: Settings, x: f32, y:
 async fn wb_pick(state: St<'_>, path: String, settings: Settings, x: f32, y: f32) -> Result<Option<(f32, f32)>, String> {
     let st = Arc::clone(&state);
     blocking(move || {
-        let e = cached(&st, &path)?;
+        let e = cached(&st, &path, settings.process, &settings.profile)?;
         let cr = settings.crop;
         let x = if cr.flip_h { 1.0 - x } else { x };
         let (ux, uy) = match cr.rot90.rem_euclid(4) {
@@ -654,7 +672,7 @@ async fn wb_pick(state: St<'_>, path: String, settings: Settings, x: f32, y: f32
 async fn match_reference(state: St<'_>, path: String, settings: Settings, reference: String) -> Result<(grade_core::Adjust, f32), String> {
     let st = Arc::clone(&state);
     blocking(move || {
-        let e = cached(&st, &path)?;
+        let e = cached(&st, &path, settings.process, &settings.profile)?;
         let (r, _) = grade_core::decode::load_preview(std::path::Path::new(&reference), 800).map_err(|e| e.to_string())?;
         Ok(grade_core::matching::match_reference(&e.photo, &e.analysis, &settings, &r))
     })
@@ -666,7 +684,7 @@ async fn match_reference(state: St<'_>, path: String, settings: Settings, refere
 async fn mask_overlay(state: St<'_>, path: String, settings: Settings, index: usize) -> Result<String, String> {
     let st = Arc::clone(&state);
     blocking(move || {
-        let e = cached(&st, &path)?;
+        let e = cached(&st, &path, settings.process, &settings.profile)?;
         let m = settings.masks.get(index).ok_or("no such mask")?;
         let seg = e.segments(std::slice::from_ref(m), &settings.lens)?;
         let shown = e.lensed(&e.photo, &settings.lens);
@@ -687,7 +705,7 @@ async fn mask_overlay(state: St<'_>, path: String, settings: Settings, index: us
 async fn focus_mask(state: St<'_>, path: String, settings: Settings) -> Result<String, String> {
     let st = Arc::clone(&state);
     blocking(move || {
-        let e = cached(&st, &path)?;
+        let e = cached(&st, &path, settings.process, &settings.profile)?;
         let shown = e.lensed(&e.photo, &settings.lens);
         let v = grade_core::output::focus_mask(&shown);
         let p = Photo { width: shown.width, height: shown.height, data: v.iter().map(|&a| [a, a, a]).collect(), from_raw: false };

@@ -483,3 +483,7 @@ button.quiet { background: none; }
 .r-fix { margin-left: 8px; font-size: 11px; padding: 1px 8px; border-radius: 10px; border: 1px solid var(--accent); background: transparent; color: var(--accent); cursor: pointer; }
 .r-fix:hover, .r-fix:focus-visible { background: rgba(111,168,220,.18); color: #fff; }
 .fix-all { cursor: pointer; font-size: 11px; }
+
+.profile-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 4px 0 8px; }
+.profile-row select { flex: 1; max-width: 62%; }
+.pv-note { font-size: 11px; color: var(--muted); margin: 4px 0 8px; }

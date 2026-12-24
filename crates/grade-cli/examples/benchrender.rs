@@ -20,16 +20,24 @@ fn main() {
         let p = Path::new(f);
         let stem = p.file_stem().unwrap().to_str().unwrap();
         let t = std::time::Instant::now();
-        let Ok((photo, _)) = decode::load_preview(p, long) else {
-            eprintln!("{stem}: cannot read");
-            continue;
-        };
-        let an = analyze(&photo);
-        for (tag, auto, look) in [("asshot", false, "normal"), ("auto", true, "natural")] {
-            let s = Settings { auto, look: look.into(), ..Default::default() };
-            let g = grade_with(&an, &s).unwrap();
-            save(&g.apply_exact(&photo), &out.join(format!("{stem}__jg_{tag}.png")));
+        // JoshGrade Standard (fixed profile) and Camera Match (follows the in-camera JPEG)
+        let mut photo = None;
+        for profile in ["standard", "camera"] {
+            let Ok((ph, _)) = process::with_profile(profile, || decode::load_preview(p, long)) else {
+                eprintln!("{stem}: cannot read");
+                continue;
+            };
+            let an = analyze(&ph);
+            let pre = if profile == "standard" { "std" } else { "cam" };
+            for (tag, auto, look) in [("asshot", false, "normal"), ("auto", true, "natural")] {
+                let s = Settings { auto, look: look.into(), profile: profile.into(), ..Default::default() };
+                let g = grade_with(&an, &s).unwrap();
+                let lifted = facelift::apply(&ph, &an, &s, &masks::View::whole(&ph));
+                save(&g.apply_exact(&lifted), &out.join(format!("{stem}__jg_{pre}_{tag}.png")));
+            }
+            photo = Some(ph);
         }
+        let Some(photo) = photo else { continue };
         // skin mask: the middle of each face the face finder sees
         let faces = retouch::face_boxes(&photo);
         let (w, h) = (photo.width, photo.height);
