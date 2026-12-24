@@ -23,6 +23,7 @@ pub struct Grade {
     band_sat: [f32; 8],
     band_lum: [f32; 8],
     band_hue: [f32; 8],
+    any_mix: bool,
     any_hue: bool,
     sh_tint: Rgb,
     hl_tint: Rgb,
@@ -118,6 +119,7 @@ impl Grade {
             band_lum,
             band_hue,
             any_hue: band_hue.iter().any(|h| h.abs() > 0.01),
+            any_mix: band_sat.iter().any(|v| (v - 1.0).abs() > 1e-3) || band_lum.iter().any(|v| v.abs() > 1e-3),
             sh_tint: tint_vector(look.sh_hue).map(|v| v * look.sh_amt),
             hl_tint: tint_vector(look.hl_hue).map(|v| v * look.hl_amt),
             fade: look.fade,
@@ -180,32 +182,12 @@ impl Grade {
             let s = saturation(c);
             let skin = skin_weight(c);
 
-            // Colour mixer (auto fixes for over-strong colours + your HSL sliders).
-            if s > 0.0 {
-                let w = band_weights(hue(c));
-                let mut bs = 0.0;
-                let mut bl = 0.0;
-                let mut bh = 0.0;
-                for i in 0..8 {
-                    if w[i] > 0.0 {
-                        bs += w[i] * self.band_sat[i];
-                        bl += w[i] * self.band_lum[i];
-                        bh += w[i] * self.band_hue[i];
-                    }
-                }
-                if self.any_hue && bh.abs() > 0.01 {
-                    let hsv = rgb_to_hsv(c);
-                    c = hsv_to_rgb(hsv[0] + bh * s.min(0.4) * 2.5, hsv[1], hsv[2]);
-                }
-                let y = luma(c);
-                // Fade the effect in with saturation, so greys are never tinted.
-                let sw = (s * 3.0).min(1.0);
-                let f = 1.0 + (bs - 1.0) * sw;
-                c = c.map(|v| y + (v - y) * f);
-                let lf = 1.0 + bl * sw;
-                c = c.map(|v| v * lf);
+            // Colour mixer (auto fixes for over-strong colours + your HSL sliders), done in
+            // OKLCh: a hue change keeps brightness, a saturation change keeps hue and
+            // brightness, and the bands follow how people see colour (not HSV's uneven wheel).
+            if s > 0.0 && (self.any_mix || self.any_hue) {
+                c = self.mix_oklch(c);
             }
-
             // Vibrance + saturation + creative green desaturation, protecting skin.
             let y = luma(c);
             let s = saturation(c);
@@ -421,8 +403,7 @@ fn protect_skin(inp: Rgb, out: Rgb) -> Rgb {
     let r_ok = if r > 1.0 { 1.0 + 0.25 * ((r - 1.0) / 0.25).tanh() } else { 1.0 - 0.2 * ((1.0 - r) / 0.2).tanh() };
     let nh = (ha + dh + (dh_ok - dh) * w).to_radians();
     let nc = ca * (r + (r_ok - r) * w);
-    let o = crate::color::from_oklab([b[0], nc * nh.cos(), nc * nh.sin()]);
-    // keep anything already out of range as it was (no new clipping)
+    let o = crate::color::oklch_in_gamut(b[0], nc, nh);
     if o.iter().any(|v| !v.is_finite()) {
         return out;
     }
@@ -449,5 +430,52 @@ mod skin_tests {
         // a sky blue is not touched
         let sky = [0.4f32, 0.6, 0.9];
         assert_eq!(protect_skin(sky, [0.3, 0.5, 1.0]), [0.3, 0.5, 1.0]);
+    }
+}
+
+impl Grade {
+    fn mix_oklch(&self, c: Rgb) -> Rgb {
+        let o = crate::color::oklab(c.map(|v| v.clamp(0.0, 1.0)));
+        let ch = (o[1] * o[1] + o[2] * o[2]).sqrt();
+        if ch < 1e-4 {
+            return c;
+        }
+        let h = o[2].atan2(o[1]).to_degrees().rem_euclid(360.0);
+        let w = crate::color::ok_band_weights(h);
+        let (mut bs, mut bl, mut bh) = (0.0, 0.0, 0.0);
+        for i in 0..8 {
+            if w[i] > 0.0 {
+                bs += w[i] * self.band_sat[i];
+                bl += w[i] * self.band_lum[i];
+                bh += w[i] * self.band_hue[i];
+            }
+        }
+        // fade in with colourfulness so greys and near-greys are never tinted
+        let wc = (ch / 0.06).min(1.0);
+        let nh = (h + bh * wc).to_radians();
+        let nc = ch * (1.0 + (bs - 1.0) * wc);
+        let nl = o[0] * (1.0 + bl * wc * 0.8);
+        crate::color::oklch_in_gamut(nl, nc.max(0.0), nh)
+    }
+}
+
+#[cfg(test)]
+mod mixer_tests {
+    #[test]
+    fn oklch_gamut_mapping_keeps_hue_and_lightness() {
+        // a very colourful blue pushed far outside sRGB
+        let o = crate::color::oklch_in_gamut(0.45, 0.5, 264f32.to_radians());
+        let b = crate::color::oklab(o);
+        let h = b[2].atan2(b[1]).to_degrees().rem_euclid(360.0);
+        assert!((h - 264.0).abs() < 2.0, "hue {h}");
+        assert!((b[0] - 0.45).abs() < 0.02, "lightness {}", b[0]);
+        assert!(o.iter().all(|v| (0.0..=1.0).contains(v)));
+    }
+    #[test]
+    fn band_weights_sum_to_one() {
+        for h in 0..360 {
+            let w = crate::color::ok_band_weights(h as f32);
+            assert!((w.iter().sum::<f32>() - 1.0).abs() < 1e-4, "{h}");
+        }
     }
 }

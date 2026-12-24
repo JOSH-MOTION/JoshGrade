@@ -120,7 +120,7 @@ impl CameraLook {
         let (dh, sc) = (dh * fade, 1.0 + (sc - 1.0) * fade);
         let nh = (hue + dh).to_radians();
         let nc = c * sc;
-        crate::color::from_oklab([lab[0], nc * nh.cos(), nc * nh.sin()])
+        crate::color::oklch_in_gamut(lab[0], nc, nh)
     }
 
     /// Apply to an interleaved RGB display-encoded buffer (w×h), in place.

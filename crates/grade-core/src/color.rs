@@ -205,3 +205,65 @@ pub fn from_oklab(o: [f32; 3]) -> Rgb {
     ]
     .map(|v| to_display(v.max(0.0)))
 }
+
+/// Centre hues (OKLCh degrees) of the eight mixer bands: Red, Orange, Yellow, Green, Aqua,
+/// Blue, Purple, Magenta — placed where those colours actually sit in a perceptual wheel.
+pub const OK_BAND_HUES: [f32; 8] = [25.0, 60.0, 100.0, 140.0, 195.0, 255.0, 295.0, 335.0];
+
+/// Band weights for an OKLCh hue; neighbours blend smoothly and the weights sum to 1.
+pub fn ok_band_weights(h: f32) -> [f32; 8] {
+    let h = h.rem_euclid(360.0);
+    let mut w = [0.0f32; 8];
+    for i in 0..8 {
+        let a = OK_BAND_HUES[i];
+        let mut b = OK_BAND_HUES[(i + 1) % 8];
+        if b <= a {
+            b += 360.0;
+        }
+        let hh = if h < a { h + 360.0 } else { h };
+        if hh >= a && hh < b {
+            let t = (hh - a) / (b - a);
+            let t = t * t * (3.0 - 2.0 * t);
+            w[i] = 1.0 - t;
+            w[(i + 1) % 8] = t;
+            break;
+        }
+    }
+    w
+}
+
+/// Display sRGB for an OKLCh colour; if it falls outside sRGB, colourfulness is reduced (same
+/// hue, same lightness) until it fits, instead of clipping channels and shifting the hue.
+pub fn oklch_in_gamut(l: f32, c: f32, h_rad: f32) -> Rgb {
+    let (ca, sa) = (h_rad.cos(), h_rad.sin());
+    let l = l.clamp(0.0, 1.0);
+    let at = |k: f32| oklab_to_linear([l, k * ca, k * sa]);
+    let ok = |p: [f32; 3]| p.iter().all(|v| *v >= -1e-4 && *v <= 1.0 + 1e-4);
+    let p = at(c);
+    if ok(p) {
+        return p.map(|v| to_display(v.clamp(0.0, 1.0)));
+    }
+    let (mut lo, mut hi) = (0.0f32, c);
+    for _ in 0..12 {
+        let m = 0.5 * (lo + hi);
+        if ok(at(m)) {
+            lo = m;
+        } else {
+            hi = m;
+        }
+    }
+    at(lo).map(|v| to_display(v.clamp(0.0, 1.0)))
+}
+
+/// Linear sRGB (not clipped) from OKLab.
+pub fn oklab_to_linear(o: [f32; 3]) -> [f32; 3] {
+    let l = o[0] + 0.3963377774 * o[1] + 0.2158037573 * o[2];
+    let m = o[0] - 0.1055613458 * o[1] - 0.0638541728 * o[2];
+    let s = o[0] - 0.0894841775 * o[1] - 1.2914855480 * o[2];
+    let (l, m, s) = (l * l * l, m * m * m, s * s * s);
+    [
+        4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+        -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+        -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s,
+    ]
+}
