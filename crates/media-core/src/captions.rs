@@ -323,6 +323,7 @@ fn is_abbrev(w: &str) -> bool {
 }
 
 pub fn build_cues(words: &[Word], style: &CueStyle) -> Vec<Cue> {
+    let words = &spread_crammed(words)[..];
     let max_total = style.max_chars * style.max_lines.max(1);
     let mut cues: Vec<Cue> = Vec::new();
     let mut cur: Vec<&Word> = Vec::new();
@@ -362,9 +363,63 @@ pub fn build_cues(words: &[Word], style: &CueStyle) -> Vec<Cue> {
     for i in 0..cues.len() {
         let next = cues.get(i + 1).map(|c| c.start).unwrap_or(f64::MAX);
         let c = &mut cues[i];
-        c.end = (c.end + 0.25).max(c.start + 0.8).min(next - 0.04).max(c.start + 0.3);
+        // between two phrases of one flow the words stay up until the next ones: an empty
+        // frame or two in between looks like flicker
+        c.end = if next - c.end < 0.9 { next } else { (c.end + 0.4).max(c.start + 0.8).min(next) };
     }
     cues
+}
+
+/// The recogniser sometimes hears a repeated phrase ("God bless you, God bless you") and crams
+/// the repeats into a fraction of a second, so they would only flash past. Those words, with the
+/// ones around them that got too much time, are spread out evenly by length.
+pub fn spread_crammed(words: &[Word]) -> Vec<Word> {
+    let mut v = words.to_vec();
+    let need = |w: &Word| 0.09 + 0.022 * w.text.chars().count() as f64;
+    let mut i = 0;
+    while i < v.len() {
+        // three or more words in a row, each with far less time than it takes to say
+        let quick = |k: usize| k + 1 < v.len() && v[k + 1].start - v[k].start < need(&v[k]) * 0.6;
+        if !quick(i) {
+            i += 1;
+            continue;
+        }
+        let mut j = i;
+        while quick(j) {
+            j += 1;
+        }
+        if j - i < 2 {
+            i = j + 1;
+            continue;
+        }
+        let (mut a, mut b) = (i, j); // words a..=b share the time from a's start to `till`
+        let till = |b: usize| v.get(b + 1).map(|n| n.start.min(v[b].end + 0.4)).unwrap_or(v[b].end).max(v[b].start);
+        loop {
+            let want: f64 = v[a..=b].iter().map(need).sum::<f64>() * 1.25;
+            if till(b) - v[a].start >= want || j - i + 12 < b - a {
+                break;
+            }
+            // time comes from the neighbours in the same breath, first the ones before
+            if a > 0 && v[a].start - v[a - 1].end < 0.5 {
+                a -= 1;
+            } else if b + 1 < v.len() && v[b + 1].start - v[b].end < 0.5 {
+                b += 1;
+            } else {
+                break;
+            }
+        }
+        let (from, to) = (v[a].start, till(b));
+        let total: f64 = v[a..=b].iter().map(need).sum();
+        let mut t = from;
+        for w in &mut v[a..=b] {
+            let d = (to - from) * need(w) / total;
+            w.start = t;
+            t += d;
+            w.end = t;
+        }
+        i = b + 1;
+    }
+    v
 }
 
 /// Split into up to `lines` balanced lines of at most `max` characters (prefers breaking after punctuation).
@@ -581,5 +636,27 @@ fn iso639_2(code: &str) -> &'static str {
         "en" => "eng", "fr" => "fra", "es" => "spa", "de" => "deu", "pt" => "por", "it" => "ita",
         "yo" => "yor", "ha" => "hau", "sw" => "swa", "ar" => "ara", "zh" => "zho", "ja" => "jpn",
         "ko" => "kor", "ru" => "rus", "nl" => "nld", "hi" => "hin", _ => "und",
+    }
+}
+
+#[cfg(test)]
+mod timing_tests {
+    use super::*;
+
+    #[test]
+    fn repeated_phrases_get_time_and_captions_never_blink() {
+        // real timings from a pastor's greeting
+        let raw = [("God", 0.1, 0.53), ("bless", 0.53, 1.44), ("you,", 1.44, 2.01), ("God", 2.01, 2.06), ("bless", 2.03, 2.08), ("you,", 2.07, 2.12), ("God", 2.1, 2.15), ("bless", 2.12, 2.17), ("you.", 2.16, 2.24), ("My", 2.34, 2.44), ("name", 2.44, 2.82), ("is", 2.85, 3.05), ("Smith", 3.05, 3.6), ("from", 5.6, 5.82)];
+        let words: Vec<Word> = raw.iter().map(|w| Word { text: w.0.into(), start: w.1, end: w.2, prob: 0.9 }).collect();
+        let v = spread_crammed(&words);
+        assert!(v.windows(2).all(|p| p[1].start - p[0].start > 0.09), "{v:?}");
+        assert_eq!((v[0].start, v[9].start, v[13].start), (0.1, 2.34, 5.6), "well-timed words stay");
+        for max_words in [1, 3, 0] {
+            let c = build_cues(&words, &CueStyle { max_chars: 28, max_lines: 2, max_words, uppercase: false });
+            for p in c.windows(2) {
+                let gap = p[1].start - p[0].end;
+                assert!(gap.abs() < 1e-9 || gap > 0.4, "blink of {gap:.3} s: {p:?}");
+            }
+        }
     }
 }

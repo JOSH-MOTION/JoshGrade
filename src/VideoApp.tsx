@@ -5,11 +5,12 @@ import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { CaptionView, Template, TemplateTile } from "./CaptionTemplates";
-import { KBlock, KineticView } from "./Kinetic";
+import { Template, TemplateTile } from "./CaptionTemplates";
+import { KBlock } from "./Kinetic";
 import { TrailerTab } from "./TrailerTab";
 import { PreviewNote, usePreviewSource } from "./preview";
 import { PlaceLayer, point } from "./Place";
+import { CaptionOverlay } from "./CaptionOverlay";
 import { AutoCutTab, Scene } from "./AutoCutTab";
 
 // ---------------------------------------------------------------- types
@@ -369,24 +370,11 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
       return;
     }
     const t = setTimeout(() => {
-      invoke<KBlock[]>("kinetic_layout", { cues: itemCues, design: tpl.id, width: vw, height: vh, scale, position }).then((b) => setKblocks(b ?? [])).catch(() => {});
+      invoke<KBlock[]>("kinetic_layout", { cues: itemCues, design: tpl.id, width: vw, height: vh, scale, position }).then((b) => setKblocks(b ?? [])).catch((e) => setToast({ text: `Couldn't draw this design: ${e}` }));
     }, 120);
     return () => clearTimeout(t);
   }, [tpl?.id, tpl?.mode, itemCues, vw, vh, scale, position]);
-  // big words land on the beat, so they need a finer clock than the player's four ticks a second
-  useEffect(() => {
-    if (tpl?.mode !== "kinetic" || tab !== "captions") return;
-    let raf = 0;
-    const tick = () => {
-      const v = videoRef.current;
-      if (v && !v.paused) setNow(v.currentTime);
-      raf = requestAnimationFrame(tick);
-    };
-    raf = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(raf);
-  }, [tpl?.mode, tab]);
-
-  const activeCue = itemCues?.findIndex((c) => now >= c.start && now <= c.end) ?? -1;
+  const activeCue = itemCues?.findIndex((c) => now >= c.start && now < c.end) ?? -1;
   const cueListRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (activeCue < 0) return;
@@ -710,10 +698,10 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
                       <audio ref={videoRef} src={convertFileSrc(capItem.path)} controls onTimeUpdate={(e) => setNow(e.currentTarget.currentTime)} />
                     </div>
                   )}
-                  {activeCue >= 0 && itemCues && tpl && (
+                  {!!itemCues?.length && tpl && (
                     <div className="cap-frame" style={{ top: videoBox.top, left: videoBox.left, width: videoBox.w, height: videoBox.h }}>
                       <PlaceLayer drawn={tpl.mode === "kinetic" ? kblocks : position} onPlace={setPosition} onTap={() => { const v = videoRef.current; if (v) v.paused ? v.play().catch(() => {}) : v.pause(); }}>
-                        {tpl.mode === "kinetic" ? <KineticView blocks={kblocks} t={now} w={vw} h={vh} /> : <CaptionView tpl={tpl} cue={itemCues[activeCue]} t={now} frameW={videoBox.w} frameH={videoBox.h} scale={scale} position={position} cueKey={activeCue} />}
+                        <CaptionOverlay player={videoRef} tpl={tpl} cues={itemCues} blocks={kblocks} vw={vw} vh={vh} frameW={videoBox.w} frameH={videoBox.h} scale={scale} position={position} />
                       </PlaceLayer>
                     </div>
                   )}

@@ -6,5 +6,6 @@ export default defineConfig({
   plugins: [react()],
   clearScreen: false,
   server: { port: 1420, strictPort: true, watch: { ignored: ["**/src-tauri/**", "**/target/**"] } },
-  build: { target: "safari15", outDir: "dist", emptyOutDir: true },
+  // older Macs: spell out the newer CSS shorthands
+  build: { target: "safari15", cssTarget: "safari13", outDir: "dist", emptyOutDir: true },
 });

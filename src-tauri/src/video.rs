@@ -240,6 +240,10 @@ pub async fn caption_transcribe(app: AppHandle, state: VSt<'_>, path: String, mo
         captions::transcribe(&t, &ctx, Path::new(&path), &TranscribeOptions { language, translate }, &cancel, &mut |p| {
             let _ = app.emit("caption-progress", p);
         })
+        .map(|mut r| {
+            r.words = captions::spread_crammed(&r.words);
+            r
+        })
         .map_err(|e| e.to_string())
     })
     .await

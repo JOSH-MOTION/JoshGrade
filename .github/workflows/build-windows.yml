@@ -25,9 +25,9 @@ jobs:
       CMAKE_MSVC_RUNTIME_LIBRARY: MultiThreaded
       CMAKE_POLICY_DEFAULT_CMP0091: NEW
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v5
         with:
           node-version: 20
           cache: npm
@@ -68,7 +68,7 @@ jobs:
           prerelease: false
 
       - name: Keep a copy as a build artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: JoshGrade-windows
           path: target/release/bundle/nsis/*.exe
