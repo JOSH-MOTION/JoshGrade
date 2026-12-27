@@ -24,6 +24,8 @@ pub enum Mode {
     Build,
     /// One word on screen at a time.
     Single,
+    /// Big cinematic titles, laid out by [`crate::kinetic`] (the template id is the design id).
+    Kinetic,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
@@ -99,6 +101,27 @@ const BASE: Template = Template {
 };
 
 pub const TEMPLATES: &[Template] = &[
+    // ---------------- Cinematic (big sermon-trailer titles)
+    Template { id: "sermon-impact", name: "Impact", category: "Cinematic",
+        description: "Small words around one huge key word that lands as it is spoken. Sermon trailers and speeches.",
+        font: "Anton", bold: false, uppercase: true, size: 20.0, highlight: "#FFFFFF", mode: Mode::Kinetic, anim: Anim::None, outline_w: 0.0,
+        position: "middle", max_words: 14, max_lines: 1, max_chars: 90, char_w: 0.01, ..BASE },
+    Template { id: "sermon-gold", name: "Gold", category: "Cinematic",
+        description: "Like Impact, with the key word in gold.",
+        font: "Anton", bold: false, uppercase: true, size: 20.0, highlight: "#F4C04E", mode: Mode::Kinetic, anim: Anim::None, outline_w: 0.0,
+        position: "middle", max_words: 14, max_lines: 1, max_chars: 90, char_w: 0.01, ..BASE },
+    Template { id: "sermon-echo", name: "Echo", category: "Cinematic",
+        description: "The key word slams in, then repeats in outline above and below.",
+        font: "Anton", bold: false, uppercase: true, size: 20.0, highlight: "#FFFFFF", mode: Mode::Kinetic, anim: Anim::None, outline_w: 0.0,
+        position: "middle", max_words: 14, max_lines: 1, max_chars: 90, char_w: 0.01, ..BASE },
+    Template { id: "sermon-slam", name: "Slam", category: "Cinematic",
+        description: "One huge word at a time, filling the width. Fast, loud moments.",
+        font: "Anton", bold: false, uppercase: true, size: 20.0, highlight: "#FFFFFF", mode: Mode::Kinetic, anim: Anim::None, outline_w: 0.0,
+        position: "middle", max_words: 14, max_lines: 1, max_chars: 90, char_w: 0.01, ..BASE },
+    Template { id: "sermon-elegant", name: "Elegant", category: "Cinematic",
+        description: "Gentle cream italics with a tall, wide-set key word. Worship, testimonies, weddings.",
+        font: "Bebas Neue", bold: false, uppercase: true, size: 20.0, highlight: "#FFFFFF", mode: Mode::Kinetic, anim: Anim::None, outline_w: 0.0,
+        position: "middle", max_words: 14, max_lines: 1, max_chars: 90, char_w: 0.01, ..BASE },
     // ---------------- Clean
     Template { id: "classic", name: "Classic", category: "Clean",
         description: "Bold white with a black outline. Readable on anything: interviews, documentaries, YouTube.",
@@ -329,6 +352,9 @@ fn style_line(name: &str, tpl: &Template, fs: f32, primary: &str, secondary: &st
 
 /// Build the complete ASS script for these captions in this template.
 pub fn to_ass(cues: &[Cue], tpl: &Template, o: &RenderOpts) -> String {
+    if tpl.mode == Mode::Kinetic {
+        return crate::kinetic::to_ass(&crate::kinetic::layout(cues, tpl.id, o.width, o.height, o.scale, &o.position), o.width, o.height);
+    }
     let (w, h) = (o.width.max(16) as f32, o.height.max(16) as f32);
     let fs = font_px(tpl, w, h, o.scale);
     let position = if o.position.is_empty() { tpl.position } else { o.position.as_str() };
@@ -490,6 +516,7 @@ Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour,
                     ev(&mut s, 0, a, b, &t);
                 }
             }
+            Mode::Kinetic => {}
             Mode::Single => {
                 for (k, &(a, b)) in bounds.iter().enumerate() {
                     let wd = escape(&up(&words[k].0));

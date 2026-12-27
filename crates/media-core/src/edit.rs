@@ -32,9 +32,45 @@ pub struct EditClip {
     pub keep: Vec<Segment>,
 }
 
+/// Final loudness for online video.
+pub const LOUDNESS: &str = "aresample=48000,loudnorm=I=-14:TP=-1.5:LRA=9,aresample=48000";
+
+/// Voice clean-up for speech in a hall, set from this recording's own noise: rumble out, steady
+/// hiss and fan noise down, the gaps between words quieter, mud down and clarity up, then gentle
+/// compression so quiet words stay audible. `parts` = (start, length) of the pieces to measure.
+/// (It lowers noise; it can't fully remove the echo of a big room.)
+pub fn voice_chain(tools: &Tools, path: &Path, parts: &[(f64, f64)]) -> String {
+    const STEP: usize = 1600;
+    let mut lv: Vec<f32> = Vec::new();
+    for (a, d) in parts {
+        let (mut sum, mut n) = (0.0f64, 0usize);
+        let _ = ffmpeg::stream_audio(tools, path, 16000, Some(*a), Some(*d), |c| {
+            for v in c {
+                sum += (*v as f64).powi(2);
+                n += 1;
+                if n == STEP {
+                    lv.push((sum / STEP as f64).sqrt() as f32);
+                    sum = 0.0;
+                    n = 0;
+                }
+            }
+        });
+    }
+    // digital silence says nothing about the room
+    lv.retain(|v| *v > 1e-5);
+    lv.sort_by(f32::total_cmp);
+    let at = |q: f32| lv.get((lv.len() as f32 * q) as usize).copied();
+    let (floor, speech) = (at(0.1).unwrap_or(0.001), at(0.9).unwrap_or(0.1));
+    let nf = (20.0 * floor.max(1e-5).log10() + 6.0).clamp(-80.0, -20.0);
+    let gate = (floor * 1.6).min(speech * 0.25).clamp(0.0005, 0.1);
+    format!("highpass=f=85,afftdn=nr=18:nf={nf:.1},agate=threshold={gate:.5}:ratio=2:range=0.2:attack=8:release=260:knee=6,equalizer=f=260:t=q:w=1.1:g=-3,equalizer=f=3400:t=q:w=1.0:g=2.5,acompressor=threshold=0.09:ratio=3:attack=12:release=220:makeup=2")
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ExportOptions {
+    /// Clean the voice and bring the sound to a steady online level (-14 LUFS).
+    pub voice: bool,
     /// .cube LUT to grade the picture with.
     pub lut: Option<String>,
     /// Output size; None = the first clip's size.
@@ -64,7 +100,7 @@ pub fn clean(keep: &[Segment], duration: f64) -> Vec<Segment> {
 }
 
 /// Hardware H.264 on Macs (fast, cool laptop), x264 elsewhere.
-fn video_codec(tools: &Tools, w: u32, h: u32, fps: f64) -> Vec<String> {
+pub fn video_codec(tools: &Tools, w: u32, h: u32, fps: f64) -> Vec<String> {
     let has_vt = std::process::Command::new(&tools.ffmpeg)
         .args(["-hide_banner", "-encoders"])
         .output()
@@ -123,7 +159,14 @@ pub fn export(
             graph.push(';');
         }
         if info.has_audio {
-            graph.push_str(&format!("[{i}:a:0]asplit={n}"));
+            let clean = if opts.voice {
+                // listen to a few stretches of the clip rather than all of it
+                let d = info.duration;
+                format!("{},", voice_chain(tools, Path::new(&c.path), &[(0.0, 25.0), (d * 0.35, 25.0), (d * 0.7, 25.0)]))
+            } else {
+                String::new()
+            };
+            graph.push_str(&format!("[{i}:a:0]{clean}asplit={n}"));
             for k in 0..n {
                 graph.push_str(&format!("[sa{i}_{k}]"));
             }
@@ -166,6 +209,12 @@ pub fn export(
     } else {
         "[cv]"
     };
+    let aout = if opts.voice {
+        graph.push_str(&format!(";[ca]{LOUDNESS}[va]"));
+        "[va]"
+    } else {
+        "[ca]"
+    };
     // Long filter graphs go in a file (command lines have a length limit).
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let tmp = std::env::temp_dir().join(format!("joshgrade-edit-{}-{}.txt", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
@@ -179,7 +228,7 @@ pub fn export(
         cmd.arg("-i").arg(&c.path);
     }
     cmd.arg(if script_flag_new(tools) { "-/filter_complex" } else { "-filter_complex_script" }).arg(&tmp);
-    cmd.args(["-map", vout, "-map", "[ca]"]);
+    cmd.args(["-map", vout, "-map", aout]);
     cmd.args(video_codec(tools, w, h, fps));
     cmd.args(["-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"]);
     cmd.arg(out);
@@ -312,7 +361,7 @@ pub fn frame_rgb(tools: &Tools, input: &Path, t: f64, max_side: u32) -> Result<(
 }
 
 /// ffmpeg 7.1+ reads option values from files with `-/option`; older ones use `-filter_complex_script`.
-fn script_flag_new(tools: &Tools) -> bool {
+pub fn script_flag_new(tools: &Tools) -> bool {
     let out = std::process::Command::new(&tools.ffmpeg).arg("-version").output();
     let v = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     // "ffmpeg version 7.1.1 ..." / "ffmpeg version N-118000-g..." (git builds are new)

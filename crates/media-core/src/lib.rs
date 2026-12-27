@@ -4,9 +4,12 @@ pub mod captions;
 pub mod edit;
 pub mod export;
 pub mod ffmpeg;
+pub mod kinetic;
 pub mod landmarks;
+pub mod proxy;
 pub mod sync;
 pub mod templates;
+pub mod trailer;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {

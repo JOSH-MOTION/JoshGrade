@@ -1,6 +1,7 @@
 import { CSSProperties, useEffect, useState } from "react";
+import { KSAMPLE, KineticView } from "./Kinetic";
 
-export type Mode = "static" | "highlight" | "highlight_scale" | "highlight_cycle" | "karaoke" | "build" | "single";
+export type Mode = "static" | "highlight" | "highlight_scale" | "highlight_cycle" | "karaoke" | "build" | "single" | "kinetic";
 export type Anim = "none" | "fade" | "slow_fade" | "pop" | "bounce" | "slide_up" | "neon" | "glitch";
 export type Template = {
   id: string; name: string; category: string; description: string;
@@ -201,7 +202,7 @@ export function TemplateTile({ tpl, selected, onPick }: { tpl: Template; selecte
       aria-pressed={selected}
     >
       <span className="tpl-stage">
-        {t <= 2.6 && (
+        {tpl.mode === "kinetic" ? <KineticView key={loop} blocks={KSAMPLE[tpl.id] ?? []} t={playing ? t : 1.9} w={104} h={62} /> : t <= 2.6 && (
           <CaptionView
             tpl={tpl}
             cue={cue}

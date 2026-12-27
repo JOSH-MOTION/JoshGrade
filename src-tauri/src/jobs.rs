@@ -261,11 +261,11 @@ pub fn video_lut(t: &Tools, clips: &[EditClip], settings: &Settings) -> Result<P
 }
 
 #[tauri::command]
-pub fn job_edit_export(app: AppHandle, clips: Vec<EditClip>, grade: Option<Settings>, dest: String) -> u64 {
+pub fn job_edit_export(app: AppHandle, clips: Vec<EditClip>, grade: Option<Settings>, dest: String, voice: Option<bool>) -> u64 {
     let title = format!("Export {}", base(&dest));
     start(&app, "edit", title, move |ctx| {
         let t = tools()?;
-        let mut opts = ExportOptions::default();
+        let mut opts = ExportOptions { voice: voice.unwrap_or(false), ..Default::default() };
         let lut = match &grade {
             Some(s) => {
                 ctx.progress(0.0, Some("Working out the grade…".into()));

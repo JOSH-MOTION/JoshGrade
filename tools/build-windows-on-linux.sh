@@ -2,7 +2,8 @@
 # Build the Windows installer (JoshGrade_*_x64-setup.exe) from Linux, without a Windows PC or GitHub Actions.
 # Needs: Rust, Node, clang/lld/llvm 19+, nsis, cmake, ninja, cargo-xwin (cargo install --locked cargo-xwin).
 # ffmpeg.exe / ffprobe.exe must be in src-tauri/binaries/ as ffmpeg-x86_64-pc-windows-msvc.exe etc.
-# (the npm packages @ffmpeg-installer/win32-x64 and @ffprobe-installer/win32-x64 contain them).
+# Use ffmpeg 6.1.1: https://github.com/eugeneware/ffmpeg-static/releases/tag/b6.1.1 (ffmpeg-win32-x64, ffprobe-win32-x64).
+# The npm @ffmpeg-installer package is a 2018 build: no newer camera formats.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 LLVM=/usr/lib/llvm-19/bin

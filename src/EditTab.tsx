@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
+import { PreviewNote, usePreviewSource } from "./preview";
 
 type MediaInfo = { path: string; duration: number; has_video: boolean; has_audio: boolean; width: number; height: number; fps_num: number; fps_den: number };
 export type EditItem = { path: string; kind: "video" | "audio"; info?: MediaInfo | null };
@@ -37,8 +38,14 @@ function keepOnly(keep: Seg[], a: number, b: number): Seg[] {
   return keep.map((s) => ({ start: Math.max(s.start, a), end: Math.min(s.end, b) })).filter((s) => s.end - s.start > 0.04);
 }
 
+/** The edit survives a visit to another tab. */
+let remembered: Clip[] = [];
+
 export function EditTab({ items, setItems, toast }: { items: EditItem[]; setItems: (f: (p: EditItem[]) => EditItem[]) => void; toast: (t: string) => void }) {
-  const [clips, setClips] = useState<Clip[]>([]);
+  const [clips, setClips] = useState<Clip[]>(() => remembered);
+  useEffect(() => {
+    remembered = clips;
+  }, [clips]);
   const [sel, setSel] = useState(0);
   const [inPt, setIn] = useState<number | null>(null);
   const [outPt, setOut] = useState<number | null>(null);
@@ -52,6 +59,8 @@ export function EditTab({ items, setItems, toast }: { items: EditItem[]; setItem
   const [pauseOpts, setPauseOpts] = useState({ db: -35, min: 0.6, pad: 0.15 });
   const [finding, setFinding] = useState(false);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const nowRef = useRef({ path: "", t: 0 });
+  const [voice, setVoice] = useState(false);
 
   // new files from the toolbar / drops -> clips
   useEffect(() => {
@@ -71,6 +80,7 @@ export function EditTab({ items, setItems, toast }: { items: EditItem[]; setItem
 
   const clip = clips[sel] as Clip | undefined;
   const kept = clip ? keptOf(clip) : [];
+  const source = usePreviewSource(clip?.path);
   const total = clips.reduce((a, c) => a + keptLen(c), 0);
 
   const setKeep = useCallback((f: (k: Seg[], c: Clip) => Seg[] | null) => {
@@ -82,6 +92,7 @@ export function EditTab({ items, setItems, toast }: { items: EditItem[]; setItem
     const v = videoRef.current;
     if (!v || !clip) return;
     const t = v.currentTime;
+    nowRef.current = { path: clip.path, t };
     setNow(t);
     if (skipCuts && !v.paused && clip.keep) {
       const inside = kept.some((s) => t >= s.start - 0.01 && t < s.end);
@@ -176,6 +187,7 @@ export function EditTab({ items, setItems, toast }: { items: EditItem[]; setItem
         clips: clips.map((c) => ({ path: c.path, info: c.info, keep: keptOf(c) })),
         grade: grade.on ? { auto: grade.auto, look: grade.look, strength: grade.strength } : null,
         dest,
+        voice,
       });
       toast("Exporting in the background. Follow it in Jobs (bottom left), and keep editing.");
     } catch (e) {
@@ -249,8 +261,13 @@ export function EditTab({ items, setItems, toast }: { items: EditItem[]; setItem
             <div className="edit-player">
               <video
                 ref={videoRef}
-                key={clip.path}
-                src={convertFileSrc(clip.path)}
+                key={source.url}
+                src={source.url}
+                onLoadedMetadata={(e) => {
+                  // the light copy takes over where the original was
+                  const at = nowRef.current;
+                  if (at.path === clip.path && at.t > 0.1) e.currentTarget.currentTime = at.t;
+                }}
                 onTimeUpdate={onTime}
                 onPlay={() => setPaused(false)}
                 onPause={() => setPaused(true)}
@@ -260,6 +277,7 @@ export function EditTab({ items, setItems, toast }: { items: EditItem[]; setItem
               {grade.on && showGrade && paused && gradeFrame && <img className="edit-graded" src={gradeFrame} alt="Graded preview" />}
             </div>
             <div className="edit-timeline">
+              <PreviewNote p={source} />
               <div className="etl-bar" onClick={seek} role="slider" aria-label="Position" aria-valuemin={0} aria-valuemax={dur} aria-valuenow={now}>
                 {kept.map((s, i) => <span key={`k${i}`} className="etl-keep" style={{ left: pct(s.start), width: pct(s.end - s.start) }} />)}
                 {removedParts.map((s, i) => <span key={`r${i}`} className="etl-cut" style={{ left: pct(s.start), width: pct(s.end - s.start) }} />)}
@@ -339,6 +357,12 @@ export function EditTab({ items, setItems, toast }: { items: EditItem[]; setItem
               <p className="save-hint">One grade for the whole video, worked out from frames across all clips, so every shot matches.</p>
             </>
           )}
+        </div>
+
+        <div className="group">
+          <h2>Sound</h2>
+          <label className="check"><input type="checkbox" checked={voice} onChange={(e) => setVoice(e.target.checked)} /> Clean up the voice</label>
+          <p className="save-hint">Lowers rumble, hiss and fan noise, makes speech clearer and sets a steady loudness for online. You hear it in the exported video. It can't fully remove the echo of a big hall.</p>
         </div>
 
         <div className="group export">

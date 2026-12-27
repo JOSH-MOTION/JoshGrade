@@ -519,7 +519,7 @@ pub fn burn_captions(tools: &Tools, video: &Path, cues: &[Cue], style: &BurnStyl
     std::fs::write(work.join("captions.srt"), to_srt(cues))?;
     let mut filter = String::from("subtitles=captions.srt");
     if let Some(fd) = fonts_dir() {
-        let _ = write!(filter, ":fontsdir='{}'", fd.replace('\'', "\\'"));
+        let _ = write!(filter, ":fontsdir='{}'", crate::edit::filter_path(fd));
     }
     let _ = write!(filter, ":force_style='{}'", ass_style(style, info.height));
     let stem = video.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
@@ -559,7 +559,7 @@ pub fn burn_template(tools: &Tools, video: &Path, cues: &[Cue], style: &Template
     let mut filter = String::from("ass=captions.ass");
     let fd = fonts.map(|p| p.to_string_lossy().into_owned()).or_else(|| fonts_dir().map(String::from));
     if let Some(fd) = fd {
-        let _ = write!(filter, ":fontsdir='{}'", fd.replace('\\', "/"));
+        let _ = write!(filter, ":fontsdir='{}'", crate::edit::filter_path(&fd));
     }
     let stem = video.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
     std::fs::create_dir_all(out_dir)?;

@@ -75,6 +75,12 @@ pub struct MediaInfo {
     /// reference, the timecode, or the creation time) — used to put several recorder
     /// files on one timeline.
     pub start_epoch: Option<f64>,
+    /// Video codec ("h264", "hevc", "prores", …), its pixel format ("yuv420p",
+    /// "yuv422p10le", …) and the file's overall bit rate in bits/s — used to decide whether the
+    /// player can show it smoothly or needs a light preview copy.
+    pub video_codec: String,
+    pub pix_fmt: String,
+    pub bit_rate: u64,
 }
 
 impl MediaInfo {
@@ -94,13 +100,21 @@ pub fn probe(tools: &Tools, path: &Path) -> Result<MediaInfo, Error> {
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).map_err(|e| Error::Other(e.to_string()))?;
     let mut info = MediaInfo { path: path.to_string_lossy().into_owned(), ..Default::default() };
     info.duration = v["format"]["duration"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0.0);
+    info.bit_rate = v["format"]["bit_rate"].as_str().and_then(|s| s.parse().ok()).unwrap_or(0);
     let mut tc = v["format"]["tags"]["timecode"].as_str().map(String::from);
     for s in v["streams"].as_array().cloned().unwrap_or_default() {
         match s["codec_type"].as_str() {
             Some("video") if !info.has_video && s["disposition"]["attached_pic"].as_i64() != Some(1) => {
                 info.has_video = true;
                 info.width = s["width"].as_u64().unwrap_or(0) as u32;
+                info.video_codec = s["codec_name"].as_str().unwrap_or("").to_string();
+                info.pix_fmt = s["pix_fmt"].as_str().unwrap_or("").to_string();
                 info.height = s["height"].as_u64().unwrap_or(0) as u32;
+                // phones store upright video sideways with a "turn me" note: report the size as shown
+                let turned = s["side_data_list"].as_array().into_iter().flatten().find_map(|d| d["rotation"].as_f64()).or_else(|| s["tags"]["rotate"].as_str().and_then(|r| r.parse().ok())).unwrap_or(0.0);
+                if (turned.abs() - 90.0).abs() < 1.0 || (turned.abs() - 270.0).abs() < 1.0 {
+                    std::mem::swap(&mut info.width, &mut info.height);
+                }
                 let rate = s["avg_frame_rate"].as_str().filter(|r| *r != "0/0").or(s["r_frame_rate"].as_str()).unwrap_or("0/0");
                 let mut it = rate.split('/');
                 info.fps_num = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);

@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use tauri::{Emitter, State};
 
 mod jobs;
+mod trailer;
 mod video;
 
 /// Decoded preview-size photo + analysis + "before" data, so sliders re-render instantly.
@@ -832,6 +833,7 @@ fn main() {
         .manage(Arc::new(AppState::default()))
         .manage(Arc::new(video::VideoState::default()))
         .manage(Arc::new(jobs::Jobs::default()))
+        .manage(Arc::new(trailer::TrailerState::default()))
         .invoke_handler(tauri::generate_handler![
             match_reference,
             list_looks,
@@ -878,6 +880,13 @@ fn main() {
             video::caption_templates,
             video::caption_cues,
             video::caption_save,
+            trailer::preview_source,
+            trailer::kinetic_layout,
+            trailer::trailer_suggest,
+            trailer::trailer_focus,
+            trailer::trailer_draft,
+            trailer::trailer_draft_cancel,
+            trailer::job_trailer,
             video::caption_into_video
         ])
         .run(tauri::generate_context!())

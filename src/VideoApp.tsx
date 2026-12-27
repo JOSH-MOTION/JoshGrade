@@ -6,6 +6,9 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { CaptionView, Template, TemplateTile } from "./CaptionTemplates";
+import { KBlock, KineticView } from "./Kinetic";
+import { TrailerTab } from "./TrailerTab";
+import { PreviewNote, usePreviewSource } from "./preview";
 
 // ---------------------------------------------------------------- types
 type MediaInfo = {
@@ -77,7 +80,8 @@ function Spinner() {
 
 // ---------------------------------------------------------------- app
 export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNode; active: boolean }) {
-  const [tab, setTab] = useState<"sync" | "captions" | "edit">("sync");
+  const [tab, setTab] = useState<"sync" | "captions" | "edit" | "trailer">("sync");
+  const [trailerItems, setTrailerItems] = useState<EditItem[]>([]);
   const [editItems, setEditItems] = useState<EditItem[]>([]);
   const [toast, setToast] = useState<{ text: string; reveal?: string } | null>(null);
   const [dragOver, setDragOver] = useState(false);
@@ -141,6 +145,9 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
     } else if (tabRef.current === "edit") {
       setEditItems((p) => merge(p as Item[], good.filter((i) => i.kind === "video")) as unknown as EditItem[]);
       if (good.some((i) => i.kind !== "video")) setToast({ text: "Edit works on videos; audio files were skipped." });
+    } else if (tabRef.current === "trailer") {
+      setTrailerItems((p) => merge(p as Item[], good.filter((i) => i.kind === "video")) as unknown as EditItem[]);
+      if (good.some((i) => i.kind !== "video")) setToast({ text: "Add the video here. Music goes under Sound, on the right." });
     } else {
       setCapItems((p) => merge(p, good));
     }
@@ -288,18 +295,26 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
     setDownload(null);
   };
 
-  const generate = async () => {
-    if (!capItem) return;
+  const transcribe = async (path: string, language: string, translate: boolean, model: string) => {
     setCapRun({ percent: 0, latest: "" });
     try {
-      const t = await invoke<Transcript>("caption_transcribe", { path: capItem.path, model, language, translate });
-      setTranscripts((m) => ({ ...m, [capItem.path]: t }));
-      if (!t.words.length) setToast({ text: "No speech was found in this file." });
+      const t = await invoke<Transcript>("caption_transcribe", { path, model, language, translate });
+      setTranscripts((m) => ({ ...m, [path]: t }));
+      return t;
     } catch (e) {
-      if (String(e) !== "cancelled") setToast({ text: `Captions stopped: ${e}` });
+      if (String(e) !== "cancelled") setToast({ text: `Listening stopped: ${e}` });
+      return null;
+    } finally {
+      setCapRun(null);
     }
-    setCapRun(null);
   };
+  const generate = async () => {
+    if (!capItem) return;
+    const t = await transcribe(capItem.path, language, translate, model);
+    if (t && !t.words.length) setToast({ text: "No speech was found in this file." });
+  };
+  // the trailer uses the chosen engine if it is here, else the best one that is
+  const readyModel = modelState?.downloaded ? model : ["accurate", "best", "fast"].find((id) => models.some((m) => m.id === id && m.downloaded));
 
   const editCue = (i: number, text: string) => {
     if (!capItem) return;
@@ -332,6 +347,31 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
     }
   };
 
+  const capSource = usePreviewSource(capItem?.kind === "video" ? capItem.path : undefined);
+  const [kblocks, setKblocks] = useState<KBlock[]>([]);
+  useEffect(() => {
+    if (tpl?.mode !== "kinetic" || !itemCues?.length) {
+      setKblocks([]);
+      return;
+    }
+    const t = setTimeout(() => {
+      invoke<KBlock[]>("kinetic_layout", { cues: itemCues, design: tpl.id, width: vw, height: vh, scale, position }).then((b) => setKblocks(b ?? [])).catch(() => {});
+    }, 120);
+    return () => clearTimeout(t);
+  }, [tpl?.id, tpl?.mode, itemCues, vw, vh, scale, position]);
+  // big words land on the beat, so they need a finer clock than the player's four ticks a second
+  useEffect(() => {
+    if (tpl?.mode !== "kinetic" || tab !== "captions") return;
+    let raf = 0;
+    const tick = () => {
+      const v = videoRef.current;
+      if (v && !v.paused) setNow(v.currentTime);
+      raf = requestAnimationFrame(tick);
+    };
+    raf = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(raf);
+  }, [tpl?.mode, tab]);
+
   const activeCue = itemCues?.findIndex((c) => now >= c.start && now <= c.end) ?? -1;
   const cueListRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -339,6 +379,23 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
     const el = cueListRef.current?.querySelector<HTMLElement>(`[data-cue="${activeCue}"]`);
     el?.scrollIntoView({ block: "nearest", behavior: "smooth" });
   }, [activeCue]);
+
+  const engineDownload = modelState && !modelState.downloaded && (
+    download ? (
+      <div className="progress">
+        <div className="bar"><span style={{ width: `${(download.got / Math.max(1, download.total)) * 100}%` }} /></div>
+        <div className="row small">
+          <span>Downloading {(download.got / 1e6).toFixed(0)} of {(download.total / 1e6).toFixed(0)} MB</span>
+          <button className="link" onClick={() => invoke("media_cancel")}>Stop</button>
+        </div>
+      </div>
+    ) : (
+      <>
+        <button className="wide" onClick={downloadModel}>Download {modelState.label} engine ({modelState.size_mb} MB)</button>
+        <p className="save-hint">One-time download. After that, captions work fully offline.</p>
+      </>
+    )
+  );
 
   // Caption preview is sized and placed relative to the visible video picture (not the letterbox).
   useEffect(() => {
@@ -376,6 +433,7 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
           <button role="tab" aria-selected={tab === "sync"} className={tab === "sync" ? "on" : ""} onClick={() => setTab("sync")}>Sync</button>
           <button role="tab" aria-selected={tab === "captions"} className={tab === "captions" ? "on" : ""} onClick={() => setTab("captions")}>Auto captions</button>
           <button role="tab" aria-selected={tab === "edit"} className={tab === "edit" ? "on" : ""} onClick={() => setTab("edit")}>Edit</button>
+          <button role="tab" aria-selected={tab === "trailer"} className={tab === "trailer" ? "on" : ""} onClick={() => setTab("trailer")}>Trailer</button>
         </div>
         <div className="title-actions">
           {tab === "sync" ? (
@@ -384,12 +442,26 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
               <button onClick={() => pick("audio")}>Add recorder audio</button>
             </>
           ) : (
-            <button onClick={() => pick(tab === "edit" ? "video" : "any")}>Add videos</button>
+            <button onClick={() => pick(tab === "edit" || tab === "trailer" ? "video" : "any")}>Add videos</button>
           )}
         </div>
       </header>
 
-      {tab === "edit" ? (
+      {tab === "trailer" ? (
+        <TrailerTab
+          items={trailerItems}
+          setItems={setTrailerItems}
+          templates={templates}
+          models={models}
+          transcripts={transcripts}
+          transcribe={(p, lang) => transcribe(p, lang, false, readyModel ?? model)}
+          run={capRun}
+          needEngine={<><p className="save-hint">To find lines by itself, JoshGrade needs its speech engine.</p>{engineDownload}</>}
+          toast={(text) => setToast({ text })}
+          addVideos={() => pick("video")}
+          visible={active}
+        />
+      ) : tab === "edit" ? (
         <EditTab items={editItems} setItems={setEditItems} toast={(text) => setToast({ text })} />
       ) : tab === "sync" ? (
         <>
@@ -588,7 +660,7 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
               <div className="cap-layout">
                 <div className="player" ref={playerRef}>
                   {capItem.kind === "video" ? (
-                    <video ref={videoRef} src={convertFileSrc(capItem.path)} controls onTimeUpdate={(e) => setNow(e.currentTarget.currentTime)} />
+                    <video ref={videoRef} src={capSource.url} controls onTimeUpdate={(e) => setNow(e.currentTarget.currentTime)} />
                   ) : (
                     <div className="audio-only">
                       <span>♪ {baseName(capItem.path)}</span>
@@ -597,11 +669,12 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
                   )}
                   {activeCue >= 0 && itemCues && tpl && (
                     <div className="cap-frame" style={{ top: videoBox.top, left: videoBox.left, width: videoBox.w, height: videoBox.h }}>
-                      <CaptionView tpl={tpl} cue={itemCues[activeCue]} t={now} frameW={videoBox.w} frameH={videoBox.h} scale={scale} position={position} cueKey={activeCue} />
+                      {tpl.mode === "kinetic" ? <KineticView blocks={kblocks} t={now} w={vw} h={vh} /> : <CaptionView tpl={tpl} cue={itemCues[activeCue]} t={now} frameW={videoBox.w} frameH={videoBox.h} scale={scale} position={position} cueKey={activeCue} />}
                     </div>
                   )}
                 </div>
                 <div className="cue-panel">
+                  <PreviewNote p={capSource} />
                   {capRun ? (
                     <div className="cap-progress" aria-live="polite">
                       <div className="bar"><span style={{ width: `${capRun.percent}%` }} /></div>
@@ -641,22 +714,7 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
                   </button>
                 ))}
               </div>
-              {modelState && !modelState.downloaded && (
-                download ? (
-                  <div className="progress">
-                    <div className="bar"><span style={{ width: `${(download.got / Math.max(1, download.total)) * 100}%` }} /></div>
-                    <div className="row small">
-                      <span>Downloading {(download.got / 1e6).toFixed(0)} of {(download.total / 1e6).toFixed(0)} MB</span>
-                      <button className="link" onClick={() => invoke("media_cancel")}>Stop</button>
-                    </div>
-                  </div>
-                ) : (
-                  <>
-                    <button className="wide" onClick={downloadModel}>Download {modelState.label} engine ({modelState.size_mb} MB)</button>
-                    <p className="save-hint">One-time download. After that, captions work fully offline.</p>
-                  </>
-                )
-              )}
+              {engineDownload}
 
               <label className="field">
                 <span>Spoken language</span>
@@ -763,7 +821,7 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
         </>
       )}
 
-      {dragOver && <div className="drop-veil">{tab === "sync" ? "Drop clips and audio" : tab === "edit" ? "Drop videos to edit" : "Drop videos to caption"}</div>}
+      {dragOver && <div className="drop-veil">{tab === "sync" ? "Drop clips and audio" : tab === "trailer" ? "Drop the sermon video" : tab === "edit" ? "Drop videos to edit" : "Drop videos to caption"}</div>}
       {toast && (
         <div className="toast" role="status">
           <span>{toast.text}</span>
