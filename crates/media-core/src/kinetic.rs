@@ -298,10 +298,13 @@ pub fn layout(cues: &[Cue], design_id: &str, width: u32, height: u32, scale: f32
             }
             let mut y = match position {
                 "top" => fr.h * 0.09,
-                "lower" => fr.h * 0.78 - total,
+                // clear of the face on a wide shot; clear of the TikTok / Reels buttons on a tall one
+                "lower" => fr.h * if fr.h > fr.w { 0.78 } else { 0.90 } - total,
                 "bottom" => fr.h * 0.92 - total,
                 _ => (fr.h - total) / 2.0,
             };
+            // a tall stack may not leave the frame
+            y = y.min(fr.h * 0.95 - total).max(fr.h * 0.05);
             for (i, r) in rows.iter_mut().enumerate() {
                 r.y = y + r.cap / 2.0;
                 y += r.cap + gaps.get(i).copied().unwrap_or(0.0);
@@ -445,7 +448,7 @@ mod tests {
         let c = [cue("Your breakthrough is not determined by the unrighteousness of men, it is determined by God!", 0.0, 8.0)];
         for d in DESIGNS {
             for (w, h) in [(1920, 1080), (1080, 1920), (1080, 1080)] {
-                let bl = layout(&c, d.id, w, h, 1.4, "");
+                let bl: Vec<Block> = ["", "top", "lower", "bottom"].iter().flat_map(|p| layout(&c, d.id, w, h, 1.4, p)).collect();
                 assert!(!bl.is_empty());
                 for b in &bl {
                     assert!(b.end > b.start);
