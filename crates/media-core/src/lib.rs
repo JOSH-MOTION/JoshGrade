@@ -6,6 +6,8 @@ pub mod export;
 pub mod ffmpeg;
 pub mod kinetic;
 pub mod landmarks;
+pub mod lower;
+pub mod multicam;
 pub mod proxy;
 pub mod sync;
 pub mod templates;

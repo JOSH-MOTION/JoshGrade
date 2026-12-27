@@ -358,13 +358,16 @@ pub fn to_ass(cues: &[Cue], tpl: &Template, o: &RenderOpts) -> String {
     let (w, h) = (o.width.max(16) as f32, o.height.max(16) as f32);
     let fs = font_px(tpl, w, h, o.scale);
     let position = if o.position.is_empty() { tpl.position } else { o.position.as_str() };
+    let point = crate::kinetic::point(position);
     let (align, y, margin_v) = match position {
+        _ if point.is_some() => (5, h * point.unwrap().1, 0),
         "top" => (8u8, h * 0.06, (h * 0.06) as u32),
         "middle" => (5, h * 0.5, 0),
         "lower" => (2, h * 0.75, (h * 0.25) as u32),
         _ => (2, h * 0.94, (h * 0.06) as u32),
     };
-    let ctx = Ctx { tpl, x: w / 2.0, y, h };
+    let cx = point.map(|p| w * p.0).unwrap_or(w / 2.0);
+    let ctx = Ctx { tpl, x: cx, y, h };
 
     let mut s = String::new();
     let _ = write!(
@@ -497,10 +500,11 @@ Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour,
                 let line_h = fs * 1.15 + if tpl.box_color.is_some() { fs * 0.2 } else { 0.0 };
                 let block_w = longest * fs * (tpl.char_w + tpl.spacing);
                 let block_h = lines.len() as f32 * line_h;
-                let left = (w - block_w) / 2.0;
+                let left = cx - block_w / 2.0;
                 let top = match position {
                     "top" => y,
                     "middle" => y - block_h / 2.0,
+                    _ if point.is_some() => y - block_h / 2.0,
                     _ => y - block_h,
                 };
                 for (k, &(a, b)) in bounds.iter().enumerate() {

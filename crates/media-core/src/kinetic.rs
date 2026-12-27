@@ -11,6 +11,7 @@ use std::fmt::Write as _;
 
 const ANTON: &[u8] = include_bytes!("../../../public/fonts/Anton-Regular.ttf");
 const BEBAS: &[u8] = include_bytes!("../../../public/fonts/BebasNeue-Regular.ttf");
+const SANS: &[u8] = include_bytes!("../../../public/fonts/Montserrat-ExtraBold.ttf");
 const SERIF: &[u8] = include_bytes!("../../../public/fonts/DMSerifDisplay-Italic.ttf");
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -45,14 +46,14 @@ pub fn design(id: &str) -> Option<&'static Design> {
     DESIGNS.iter().find(|d| d.id == id)
 }
 
-struct Font {
-    name: &'static str,
+pub(crate) struct Font {
+    pub name: &'static str,
     face: ttf_parser::Face<'static>,
     /// Em size as a fraction of the ASS font size (ASS sizes by the font's full height).
-    em: f32,
+    pub em: f32,
     /// Capital height, ascent: fractions of the em.
-    cap: f32,
-    asc: f32,
+    pub cap: f32,
+    pub asc: f32,
 }
 
 impl Font {
@@ -69,7 +70,7 @@ impl Font {
         Font { name, em: u / (asc + desc), cap: cap / u, asc: asc / u, face }
     }
     /// Width in ems, letter spacing included.
-    fn width(&self, s: &str, spacing: f32) -> f32 {
+    pub fn width(&self, s: &str, spacing: f32) -> f32 {
         let u = self.face.units_per_em() as f32;
         s.chars()
             .map(|c| {
@@ -80,9 +81,9 @@ impl Font {
     }
 }
 
-fn fonts() -> &'static [Font; 3] {
-    static F: std::sync::OnceLock<[Font; 3]> = std::sync::OnceLock::new();
-    F.get_or_init(|| [Font::load("Anton", ANTON), Font::load("Bebas Neue", BEBAS), Font::load("DM Serif Display", SERIF)])
+pub(crate) fn fonts() -> &'static [Font; 4] {
+    static F: std::sync::OnceLock<[Font; 4]> = std::sync::OnceLock::new();
+    F.get_or_init(|| [Font::load("Anton", ANTON), Font::load("Bebas Neue", BEBAS), Font::load("DM Serif Display", SERIF), Font::load("Montserrat ExtraBold", SANS)])
 }
 
 /// One line of text, placed by the middle of its capitals. Sizes are in video pixels.
@@ -96,6 +97,8 @@ pub struct Row {
     /// Letter spacing in pixels.
     pub spacing: f32,
     pub y: f32,
+    /// Middle of the row, left to right.
+    pub x: f32,
     /// Capital height in pixels, and the ascent (for placing the baseline).
     pub cap: f32,
     pub color: &'static str,
@@ -233,11 +236,18 @@ impl Frame {
         let f = if text.chars().all(|c| c == ' ' || fonts()[f].face.glyph_index(c).is_some()) { f } else { 0 };
         let font = &fonts()[f];
         let px = (cap / font.cap).min(max_w / font.width(&text, spacing).max(0.01));
-        Row { text, font: font.name, italic: f == 2, px, spacing: spacing * px, y: 0.0, cap: px * font.cap, color, hollow: false, at, enter, font_i: f }
+        Row { text, font: font.name, italic: f == 2, px, spacing: spacing * px, y: 0.0, x: self.w / 2.0, cap: px * font.cap, color, hollow: false, at, enter, font_i: f }
     }
 }
 
-/// Lay out these captions in a design. `position`: "" / "middle", "lower", "bottom" or "top".
+/// A position given as a point: "0.30,0.72" = the words' middle at 30% across, 72% down.
+pub fn point(position: &str) -> Option<(f32, f32)> {
+    let (x, y) = position.split_once(',')?;
+    Some((x.trim().parse::<f32>().ok()?.clamp(0.0, 1.0), y.trim().parse::<f32>().ok()?.clamp(0.0, 1.0)))
+}
+
+/// Lay out these captions in a design. `position`: "" / "middle", "lower", "bottom", "top", or
+/// a point (see [`point`]).
 pub fn layout(cues: &[Cue], design_id: &str, width: u32, height: u32, scale: f32, position: &str) -> Vec<Block> {
     let Some(d) = design(design_id) else { return vec![] };
     let fr = Frame { w: width.max(16) as f32, h: height.max(16) as f32, scale: scale.clamp(0.4, 2.0) };
@@ -301,8 +311,17 @@ pub fn layout(cues: &[Cue], design_id: &str, width: u32, height: u32, scale: f32
                 // clear of the face on a wide shot; clear of the TikTok / Reels buttons on a tall one
                 "lower" => fr.h * if fr.h > fr.w { 0.78 } else { 0.90 } - total,
                 "bottom" => fr.h * 0.92 - total,
-                _ => (fr.h - total) / 2.0,
+                p => match point(p) {
+                    Some((_, py)) => fr.h * py - total / 2.0,
+                    None => (fr.h - total) / 2.0,
+                },
             };
+            // left to right: as far as the widest row can go and still fit
+            if let Some((px, _)) = point(position) {
+                let half = rows.iter().map(|r| r.px * fonts()[r.font_i].width(&r.text, r.spacing / r.px.max(0.01)) / 2.0).fold(0.0f32, f32::max) + fr.w * 0.02;
+                let x = if half * 2.0 >= fr.w { fr.w / 2.0 } else { (fr.w * px).clamp(half, fr.w - half) };
+                rows.iter_mut().for_each(|r| r.x = x);
+            }
             // a tall stack may not leave the frame
             y = y.min(fr.h * 0.95 - total).max(fr.h * 0.05);
             for (i, r) in rows.iter_mut().enumerate() {
@@ -374,15 +393,16 @@ pub fn card(title: &str, subtitle: &str, design_id: &str, width: u32, height: u3
 pub fn write_fonts(dir: &std::path::Path) -> std::io::Result<()> {
     std::fs::write(dir.join("Anton.ttf"), ANTON)?;
     std::fs::write(dir.join("BebasNeue.ttf"), BEBAS)?;
+    std::fs::write(dir.join("Montserrat-ExtraBold.ttf"), SANS)?;
     std::fs::write(dir.join("DMSerifDisplay-Italic.ttf"), SERIF)
 }
 
-fn ass_time(t: f64) -> String {
+pub(crate) fn ass_time(t: f64) -> String {
     let cs = (t.max(0.0) * 100.0).round() as u64;
     format!("{}:{:02}:{:02}.{:02}", cs / 360_000, cs / 6000 % 60, cs / 100 % 60, cs % 100)
 }
 
-fn bgr(hex: &str) -> String {
+pub(crate) fn bgr(hex: &str) -> String {
     let v = u32::from_str_radix(hex.trim_start_matches('#'), 16).unwrap_or(0xFFFFFF);
     format!("&H{:02X}{:02X}{:02X}&", v & 255, (v >> 8) & 255, (v >> 16) & 255)
 }
@@ -407,7 +427,7 @@ Style: K,Anton,60,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,
             let cap_mid = f.asc * r.px - r.cap / 2.0;
             let y = r.y + fs / 2.0 - cap_mid;
             // trailing letter spacing pushes centred text left by half a space
-            let x = w as f32 / 2.0 + r.spacing / 2.0;
+            let x = r.x + r.spacing / 2.0;
             let ms = ((b.end - r.at) * 1000.0) as i64;
             let look = if r.hollow {
                 format!("\\1a&HFF&\\bord{:.1}\\3c{}\\3a&H50&\\shad0", (short * 0.0026).max(1.0), bgr(r.color))
@@ -448,13 +468,14 @@ mod tests {
         let c = [cue("Your breakthrough is not determined by the unrighteousness of men, it is determined by God!", 0.0, 8.0)];
         for d in DESIGNS {
             for (w, h) in [(1920, 1080), (1080, 1920), (1080, 1080)] {
-                let bl: Vec<Block> = ["", "top", "lower", "bottom"].iter().flat_map(|p| layout(&c, d.id, w, h, 1.4, p)).collect();
+                let bl: Vec<Block> = ["", "top", "lower", "bottom", "0,0", "1,1", "0.2,0.7"].iter().flat_map(|p| layout(&c, d.id, w, h, 1.4, p)).collect();
                 assert!(!bl.is_empty());
                 for b in &bl {
                     assert!(b.end > b.start);
                     for r in &b.rows {
                         let wd = fonts()[r.font_i].width(&r.text, r.spacing / r.px) * r.px;
                         assert!(wd <= w as f32 * 0.87, "{} too wide in {}: {wd}", r.text, d.id);
+                        assert!(r.x - wd / 2.0 >= 0.0 && r.x + wd / 2.0 <= w as f32, "{} off the side in {}", r.text, d.id);
                         assert!(r.y - r.cap / 2.0 > 0.0 && r.y + r.cap / 2.0 < h as f32, "{} off screen in {}", r.text, d.id);
                     }
                 }

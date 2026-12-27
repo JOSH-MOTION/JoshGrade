@@ -9,6 +9,7 @@
 use crate::captions::{Cue, Word};
 use crate::edit::{filter_path, run_with_progress, video_codec, voice_chain, LOUDNESS};
 use crate::ffmpeg::{self, Tools};
+use crate::lower::{self, Lower};
 use crate::{kinetic, Error};
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -69,6 +70,7 @@ fn sentences(words: &[Word]) -> Vec<&[Word]> {
 
 const PROMISE: &[&str] = &["god will", "god is", "you will", "you shall", "he will", "i declare", "i prophesy", "i decree", "in the name", "never again", "this year", "your season", "the lord", "is coming", "has given", "belongs to"];
 const HOUSEKEEPING: &[&str] = &["offering", "announcement", "announcements", "tithe", "momo", "parking", "microphone", "projector", "screen", "page", "verse", "chapter", "sit down", "be seated", "minutes", "turn to", "open your bible", "last week", "next week", "sunday school", "sound man", "camera"];
+const GREETING: &[&str] = &["my name is", "good morning", "good evening", "good afternoon", "bye", "see you", "thank you for", "god bless you god bless you", "welcome to", "welcome back", "junction", "subscribe"];
 const DANGLING: &[&str] = &["and", "but", "so", "because", "which", "that", "then", "or", "also"];
 const FILLER: &[&str] = &["um", "uh", "erm", "eh", "ah", "like", "basically", "actually"];
 
@@ -124,6 +126,9 @@ fn score(ws: &[Word], loud: f32) -> (f32, Vec<String>) {
     if HOUSEKEEPING.iter().any(|h| line.contains(h)) {
         s -= 4.0;
     }
+    if GREETING.iter().any(|h| line.contains(h)) {
+        s -= 4.0;
+    }
     if DANGLING.contains(&toks.first().map(String::as_str).unwrap_or("")) {
         s -= 0.9;
     }
@@ -141,19 +146,17 @@ fn score(ws: &[Word], loud: f32) -> (f32, Vec<String>) {
 /// The strongest lines, enough for about `target` seconds, in the order they should play:
 /// the best short line first as the hook, the rest as preached.
 pub fn suggest(words: &[Word], loudness: &[f32], target: f64) -> Vec<Pick> {
-    let speech: Vec<f32> = {
-        let mut v: Vec<f32> = loudness.iter().copied().filter(|v| *v > 0.004).collect();
-        v.sort_by(f32::total_cmp);
-        v
-    };
-    let typical = speech.get(speech.len() / 2).copied().unwrap_or(0.0);
-    let loud = |a: f64, b: f64| -> f32 {
+    let level = |a: f64, b: f64| -> Option<f32> {
         let (i, j) = ((a * 10.0) as usize, ((b * 10.0) as usize + 1).min(loudness.len()));
-        if typical <= 0.0 || i >= j {
-            return 1.0;
-        }
-        (loudness[i..j].iter().map(|v| v * v).sum::<f32>() / (j - i) as f32).sqrt() / typical
+        (i < j).then(|| (loudness[i..j].iter().map(|v| v * v).sum::<f32>() / (j - i) as f32).sqrt())
     };
+    // the preacher's own usual level: measured while speaking, not over music or silence
+    let typical = {
+        let mut v: Vec<f32> = sentences(words).iter().filter_map(|s| level(s[0].start, s[s.len() - 1].end)).collect();
+        v.sort_by(f32::total_cmp);
+        v.get(v.len().saturating_sub(1) / 2).copied().unwrap_or(0.0)
+    };
+    let loud = |a: f64, b: f64| -> f32 { if typical > 0.0 { level(a, b).unwrap_or(typical) / typical } else { 1.0 } };
     let mut all: Vec<Pick> = sentences(words)
         .into_iter()
         .filter(|s| s.iter().any(|w| !bare(&w.text).is_empty()))
@@ -211,6 +214,9 @@ pub struct Line {
     /// Where the preacher is, left to right (0..1), for the tall crop. None = middle.
     #[serde(default)]
     pub focus: Option<f64>,
+    /// Where this line's words go, if not where the others are.
+    #[serde(default)]
+    pub position: Option<String>,
 }
 
 /// A graphic laid over the trailer: a video or picture from a graphics pack.
@@ -243,6 +249,8 @@ pub struct Spec {
     /// Music level 0..1.
     pub music_level: f32,
     pub overlays: Vec<Overlay>,
+    /// Names and titles (lower thirds), in trailer time.
+    pub lowers: Vec<Lower>,
     /// Darken the picture a little so the words stand out (0..1).
     pub darken: f32,
     /// Film bars on the wide version.
@@ -271,8 +279,8 @@ pub fn schedule(lines: &[Line]) -> Vec<(f64, f64, f64)> {
         .collect()
 }
 
-/// The captions of the whole trailer in trailer time.
-fn cues(spec: &Spec) -> Vec<Cue> {
+/// The captions of the whole trailer in trailer time, each with its own position if it has one.
+fn cues(spec: &Spec) -> Vec<(Cue, Option<&str>)> {
     schedule(&spec.lines)
         .iter()
         .zip(&spec.lines)
@@ -280,7 +288,7 @@ fn cues(spec: &Spec) -> Vec<Cue> {
         .map(|((a, t, d), l)| {
             let sh = t - a;
             let words = l.words.iter().map(|w| Word { start: w.start + sh, end: w.end + sh, ..w.clone() }).collect();
-            Cue { start: l.start + sh, end: (t + d - 0.08).min(l.end + sh + TAIL - 0.08), text: l.text.clone(), words }
+            (Cue { start: l.start + sh, end: (t + d - 0.08).min(l.end + sh + TAIL - 0.08), text: l.text.clone(), words }, l.position.as_deref())
         })
         .collect()
 }
@@ -399,7 +407,8 @@ pub fn render(tools: &Tools, spec: &Spec, fonts: Option<&Path>, out: &Path, canc
     }
 
     // words
-    let mut blocks = kinetic::layout(&cues(spec), &spec.style, w, h, if spec.scale > 0.0 { spec.scale } else { 1.0 }, &spec.position);
+    let scale = if spec.scale > 0.0 { spec.scale } else { 1.0 };
+    let mut blocks: Vec<kinetic::Block> = cues(spec).into_iter().flat_map(|(c, p)| kinetic::layout(&[c], &spec.style, w, h, scale, p.unwrap_or(&spec.position))).collect();
     if card {
         let id = if kinetic::design(&spec.style).is_some() && spec.style != "sermon-slam" && spec.style != "sermon-echo" { spec.style.as_str() } else { "sermon-impact" };
         blocks.push(kinetic::card(&spec.title, &spec.subtitle, id, w, h, body + 0.15, total));
@@ -407,7 +416,7 @@ pub fn render(tools: &Tools, spec: &Spec, fonts: Option<&Path>, out: &Path, canc
     static N: AtomicU64 = AtomicU64::new(0);
     let work = std::env::temp_dir().join(format!("joshgrade-trailer-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&work)?;
-    std::fs::write(work.join("t.ass"), kinetic::to_ass(&blocks, w, h))?;
+    std::fs::write(work.join("t.ass"), kinetic::to_ass(&blocks, w, h) + &lower::to_ass_events(&spec.lowers, w, h, 0.0))?;
     let fd = match fonts {
         Some(p) => p.to_path_buf(),
         None => {
@@ -508,12 +517,13 @@ mod tests {
         tools.ffmpeg_cmd().args(["-y", "-f", "lavfi", "-i", "color=red:s=64x64", "-frames:v", "1"]).arg(&png).status().unwrap();
         let p = |x: &Path| x.to_string_lossy().into_owned();
         // the second line runs past the end of the file, as a careless "Mark end" can
-        let line = |a: f64, b: f64, t: &str| Line { path: p(&src), start: a, end: b, text: t.into(), words: vec![], focus: Some(0.9) };
+        let line = |a: f64, b: f64, t: &str| Line { path: p(&src), start: a, end: b, text: t.into(), words: vec![], focus: Some(0.9), position: Some("0.4,0.6".into()) };
         for tall in [false, true] {
             let spec = Spec {
                 lines: vec![line(1.0, 3.0, "When God opens a door"), line(6.0, 8.6, "Yɛn {Awurade}\\ yɛ ɔdɔ")], style: "sermon-gold".into(), scale: 1.0, position: "lower".into(), tall,
                 title: "Open Doors".into(), subtitle: "Live".into(), voice: true, music: Some(p(&music)), music_level: 0.5,
                 overlays: vec![Overlay { path: p(&png), start: 1.0, blend: "alpha".into() }, Overlay { path: p(&png), start: 0.5, blend: "screen".into() }], darken: 0.3, bars: true, draft: true, lut: None,
+                lowers: vec![Lower { name: "Pastor Kofi".into(), role: "Lead Pastor".into(), design: "box".into(), side: "left".into(), color: "#D8402F".into(), start: 0.5, len: 2.0, scale: 1.0 }],
             };
             let out = dir.join(format!("t{tall}.mp4"));
             let mut last = 0.0;

@@ -13,3 +13,7 @@ whisper-rs = "0.16"
 ureq = "2"
 rayon = "1"
 ttf-parser = "0.25"
+roxmltree = "0.20"
+
+[dev-dependencies]
+grade-core = { path = "../grade-core" }

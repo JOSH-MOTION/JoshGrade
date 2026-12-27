@@ -28,6 +28,12 @@ fn main() {
     } else if a[1] == "proxy" {
         // proxy VIDEO CACHE_DIR
         println!("{:?}", media_core::proxy::ensure_proxy(&t, Path::new(&a[2]), Path::new(&a[3]), &Default::default(), &mut |_| {}));
+    } else if a[1] == "transcribe" {
+        // transcribe MODEL.bin FILE LANGUAGE
+        let ctx = media_core::captions::load_model(Path::new(&a[2])).unwrap();
+        let o = media_core::captions::TranscribeOptions { language: a[4].clone(), translate: false };
+        let r = media_core::captions::transcribe(&t, &ctx, Path::new(&a[3]), &o, &Default::default(), &mut |_| {}).unwrap();
+        println!("{}", serde_json::to_string(&r.words).unwrap());
     } else if a[1] == "cues" {
         let w: Vec<Word> = serde_json::from_str(&std::fs::read_to_string(&a[2]).unwrap()).unwrap();
         let st = media_core::templates::layout(media_core::templates::template(&a[3]).unwrap(), 1920, 1080, 1.0);

@@ -397,3 +397,35 @@ fn sanitize_id(p: &str) -> String {
     }
     format!("{:x}", h)
 }
+
+/// A finished cut as one Premiere / Resolve timeline. `video` and `audio`: (index into `files`,
+/// first frame on the timeline, frames, seconds into the file).
+pub fn shots_xml(title: &str, files: &[&MediaInfo], lead: &MediaInfo, video: &[(usize, usize, usize, f64)], audio: &[(usize, usize, usize, f64)], total: usize) -> String {
+    let (tb, ntsc) = timebase(lead);
+    let fps = if lead.fps() > 0.0 { lead.fps() } else { tb as f64 };
+    let rate = rate_xml(tb, ntsc);
+    let mut defined = std::collections::HashSet::new();
+    let mut x = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE xmeml>\n<xmeml version=\"4\">\n<sequence id=\"sequence-1\"><name>{}</name><duration>{total}</duration>{rate}<timecode>{rate}<string>00:00:00:00</string><frame>0</frame><displayformat>NDF</displayformat></timecode><media>\n<video><format><samplecharacteristics>{rate}<width>{}</width><height>{}</height><pixelaspectratio>square</pixelaspectratio></samplecharacteristics></format>\n<track>\n", esc(title), lead.width.max(16), lead.height.max(16));
+    let mut item = |x: &mut String, id: String, (i, s, n, at): (usize, usize, usize, f64), sound: bool| {
+        let f = files[i];
+        let first = (at * fps).round() as usize;
+        let _ = write!(
+            x,
+            "<clipitem id=\"{id}\"><name>{}</name><enabled>TRUE</enabled><duration>{}</duration>{rate}<start>{s}</start><end>{}</end><in>{first}</in><out>{}</out>{}{}</clipitem>\n",
+            esc(&ffmpeg::file_name(Path::new(&f.path))), (f.duration * fps).round() as usize, s + n, first + n,
+            file_xml(&format!("file-{}", sanitize_id(&f.path)), f, tb, ntsc, fps, &mut defined),
+            if sound { "<sourcetrack><mediatype>audio</mediatype><trackindex>1</trackindex></sourcetrack>" } else { "" }
+        );
+    };
+    for (k, v) in video.iter().enumerate() {
+        item(&mut x, format!("shot-{k}"), *v, false);
+    }
+    x.push_str("</track>\n</video>\n<audio>\n");
+    let stereo = !audio.is_empty() && audio.iter().all(|a| files[a.0].audio_channels == 2);
+    let _ = writeln!(x, "<track premiereTrackType=\"{}\">", if stereo { "Stereo" } else { "Mono" });
+    for (k, a) in audio.iter().enumerate() {
+        item(&mut x, format!("sound-{k}"), *a, true);
+    }
+    x.push_str("</track>\n</audio>\n</media></sequence>\n</xmeml>\n");
+    x
+}

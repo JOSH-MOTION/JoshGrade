@@ -63,7 +63,8 @@ pub fn voice_chain(tools: &Tools, path: &Path, parts: &[(f64, f64)]) -> String {
     let (floor, speech) = (at(0.1).unwrap_or(0.001), at(0.9).unwrap_or(0.1));
     let nf = (20.0 * floor.max(1e-5).log10() + 6.0).clamp(-80.0, -20.0);
     let gate = (floor * 1.6).min(speech * 0.25).clamp(0.0005, 0.1);
-    format!("highpass=f=85,afftdn=nr=18:nf={nf:.1},agate=threshold={gate:.5}:ratio=2:range=0.2:attack=8:release=260:knee=6,equalizer=f=260:t=q:w=1.1:g=-3,equalizer=f=3400:t=q:w=1.0:g=2.5,acompressor=threshold=0.09:ratio=3:attack=12:release=220:makeup=2")
+    // the noise filter hands its sound on 25 ms late; take that back so lips and voice stay together
+    format!("aresample=48000,highpass=f=85,apad=pad_dur=0.025,afftdn=nr=18:nf={nf:.1},asetpts=PTS-0.025/TB,atrim=start=0,agate=threshold={gate:.5}:ratio=2:range=0.2:attack=8:release=260:knee=6,equalizer=f=260:t=q:w=1.1:g=-3,equalizer=f=3400:t=q:w=1.0:g=2.5,acompressor=threshold=0.09:ratio=3:attack=12:release=220:makeup=2")
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

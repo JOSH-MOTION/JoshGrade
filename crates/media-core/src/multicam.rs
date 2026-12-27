@@ -1,0 +1,1488 @@
+//! Auto cut: turns synced cameras into one edited video.
+//!
+//! 1. [`Scene`] — every clip on one shared clock, from JoshGrade's own sync or from an XML
+//!    timeline (PluralEyes, Premiere, Resolve).
+//! 2. [`analyze`] — watches each camera: black or covered lens, lost focus, whips and bumps,
+//!    where the face is and how close the shot is; and listens for speech and pauses.
+//! 3. [`plan`] — chooses the camera for every moment: never a bad one when there is a good one,
+//!    mostly the main camera, changing at natural pauses, holding shots long enough to watch.
+//! 4. [`render`] / [`cut_xml`] — the finished video, or a cut timeline to finish in an editor.
+//!
+//! Nothing is thrown away: removed parts are listed with the reason and can be put back.
+
+use crate::edit::{filter_path, run_with_progress, video_codec, voice_chain, LOUDNESS};
+use crate::ffmpeg::{self, MediaInfo, Tools};
+use crate::lower::{self, Lower};
+use crate::sync::SyncReport;
+use crate::Error;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+/// Seconds per decision step.
+pub const SLOT: f64 = 0.5;
+
+/// One file on the shared clock.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Source {
+    pub path: String,
+    pub info: MediaInfo,
+    /// Camera number, or None for a sound recorder.
+    pub camera: Option<usize>,
+    /// Shared-clock time of the file's first moment, and file seconds per shared second (drift).
+    pub start: f64,
+    #[serde(default = "one")]
+    pub rate: f64,
+    /// The part of the shared clock this file may be used for.
+    pub from: f64,
+    pub to: f64,
+}
+fn one() -> f64 {
+    1.0
+}
+
+impl Source {
+    /// File time at shared time `t`.
+    pub fn at(&self, t: f64) -> f64 {
+        ((t - self.start) * self.rate).max(0.0)
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Scene {
+    pub sources: Vec<Source>,
+    /// Camera names.
+    pub cameras: Vec<String>,
+    /// Stretches where at least one camera was rolling, with no long gap inside.
+    pub sections: Vec<(f64, f64)>,
+    /// Same order as `sections`: true = a clip that isn't synced with the other camera (extra
+    /// footage; PluralEyes parks these one after another), kept apart from the synced ones.
+    #[serde(default)]
+    pub extra: Vec<bool>,
+    /// Files the timeline mentions that aren't there.
+    #[serde(default)]
+    pub missing: Vec<String>,
+}
+
+/// Which camera a file came from: Canon-style names carry the camera's own four letters
+/// (AT8A9275); otherwise the folder and the start of the name tell cameras apart.
+fn camera_key(path: &str, info: &MediaInfo) -> String {
+    let p = Path::new(path);
+    let stem = p.file_stem().map(|s| s.to_string_lossy().to_uppercase()).unwrap_or_default();
+    let prefix = stem.trim_end_matches(|c: char| c.is_ascii_digit());
+    let generic = ["IMG_", "MVI_", "DSC_", "DJI_", "DSC0", "CLIP", "VIDEO", "GOPR", "TRIM"];
+    if prefix.len() == 4 && !generic.contains(&prefix) && prefix.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return prefix.to_string();
+    }
+    let dir = p.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+    format!("{dir}|{prefix}|{}x{}", info.width, info.height)
+}
+
+impl Scene {
+    fn finish(mut self, keys: Vec<Option<String>>) -> Scene {
+        // cameras in order of how long they rolled: the main one usually never stops
+        let mut length: BTreeMap<&String, f64> = BTreeMap::new();
+        for (s, k) in self.sources.iter().zip(&keys) {
+            if let Some(k) = k {
+                *length.entry(k).or_default() += s.to - s.from;
+            }
+        }
+        let mut order: Vec<&String> = length.keys().copied().collect();
+        order.sort_by(|a, b| length[b].total_cmp(&length[a]));
+        for (s, k) in self.sources.iter_mut().zip(&keys) {
+            s.camera = k.as_ref().and_then(|k| order.iter().position(|o| *o == k));
+        }
+        // the folder a camera's clips are in says more than its file names
+        let mut names = Vec::new();
+        for c in 0..order.len() {
+            let first = self.sources.iter().find(|s| s.camera == Some(c)).map(|s| s.path.clone()).unwrap_or_default();
+            let dir = Path::new(&first).parent().and_then(|d| d.file_name()).map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+            let shared = self.sources.iter().any(|s| s.camera.is_some_and(|x| x != c) && Path::new(&s.path).parent() == Path::new(&first).parent());
+            let n = if dir.is_empty() || shared { format!("Camera {}", (b'A' + (c % 26) as u8) as char) } else { dir };
+            names.push(if names.contains(&n) { format!("{n} ({})", c + 1) } else { n });
+        }
+        self.cameras = names;
+        self.sources.sort_by(|a, b| a.from.total_cmp(&b.from));
+        let mut sec: Vec<(f64, f64)> = Vec::new();
+        for s in self.sources.iter().filter(|s| s.camera.is_some()) {
+            match sec.last_mut() {
+                Some(l) if s.from <= l.1 + 1.0 => l.1 = l.1.max(s.to),
+                _ => sec.push((s.from, s.to)),
+            }
+        }
+        self.sections = sec.into_iter().filter(|s| s.1 - s.0 >= 1.0).collect();
+        self.extra = vec![false; self.sections.len()];
+        self
+    }
+
+    /// Clips that sit against their neighbours with no gap at all. A camera can't stop and start
+    /// again that fast, so either it split one long recording, or the sync program found no match
+    /// and simply parked them there.
+    pub fn suspects(&self) -> Vec<usize> {
+        let near = |a: f64, b: f64| (a - b).abs() < 0.045;
+        (0..self.sources.len())
+            .filter(|&i| {
+                let s = &self.sources[i];
+                let Some(cam) = s.camera else { return false };
+                let mut peers = self.sources.iter().enumerate().filter(|(j, x)| *j != i && x.camera == Some(cam));
+                // 29:59 and 4 GB files are the camera splitting a recording
+                let split = s.info.duration > 1700.0;
+                !split && peers.any(|(_, x)| near(x.to, s.from) || near(s.to, x.from)) && self.sources.iter().any(|x| x.camera != s.camera && x.from < s.to && s.from < x.to)
+            })
+            .collect()
+    }
+
+    /// Take clips off the shared clock and give each its own section after everything else.
+    pub fn set_apart(&mut self, loose: &[usize]) {
+        if loose.is_empty() {
+            return;
+        }
+        let mut t = self.sources.iter().map(|s| s.to).fold(0.0, f64::max).ceil() + 10.0;
+        let mut own = Vec::new();
+        for &i in loose {
+            let s = &mut self.sources[i];
+            let d = t - s.from;
+            s.start += d;
+            s.from += d;
+            s.to += d;
+            if s.to - s.from >= 1.0 {
+                own.push((s.from, s.to));
+            }
+            t = s.to.ceil() + 5.0;
+        }
+        self.sources.sort_by(|a, b| a.from.total_cmp(&b.from));
+        let first = own.first().map(|o| o.0).unwrap_or(f64::MAX);
+        let mut sec: Vec<(f64, f64)> = Vec::new();
+        for s in self.sources.iter().filter(|s| s.camera.is_some() && s.from < first) {
+            match sec.last_mut() {
+                Some(l) if s.from <= l.1 + 1.0 => l.1 = l.1.max(s.to),
+                _ => sec.push((s.from, s.to)),
+            }
+        }
+        sec.retain(|s| s.1 - s.0 >= 1.0);
+        self.extra = vec![false; sec.len()];
+        self.extra.resize(sec.len() + own.len(), true);
+        sec.extend(own);
+        self.sections = sec;
+    }
+
+    /// Check the clips an XML only parked, by ear, and set the unsynced ones apart.
+    pub fn check_sync(&mut self, tools: &Tools, cancel: &AtomicBool, progress: &mut dyn FnMut(f64)) {
+        let doubt = self.suspects();
+        let mut loose = Vec::new();
+        for (k, &i) in doubt.iter().enumerate() {
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            progress(k as f64 / doubt.len() as f64);
+            let a = &self.sources[i];
+            // the longest overlap with another camera or the recorder
+            let mut other: Vec<(f64, usize)> = self.sources.iter().enumerate().filter(|(_, x)| x.camera != a.camera && x.info.has_audio).map(|(j, x)| (x.to.min(a.to) - x.from.max(a.from), j)).filter(|x| x.0 > 0.3).collect();
+            other.sort_by(|x, y| y.0.total_cmp(&x.0));
+            if !other.iter().take(2).any(|(_, j)| same_moment(tools, a, &self.sources[*j]) == Some(true)) {
+                loose.push(i);
+            }
+        }
+        self.set_apart(&loose);
+        progress(1.0);
+    }
+
+    /// From JoshGrade's own sync.
+    pub fn from_report(r: &SyncReport) -> Scene {
+        let (mut v, mut keys) = (Vec::new(), Vec::new());
+        let pos = |p: &str| r.references.iter().position(|x| x.path == p).map(|i| r.positions.get(i).copied().unwrap_or(0.0));
+        for x in r.references.iter().filter(|x| !x.info.has_video) {
+            let s = pos(&x.path).unwrap_or(0.0);
+            v.push(Source { path: x.path.clone(), info: x.info.clone(), camera: None, start: s, rate: 1.0, from: s, to: s + x.info.duration });
+            keys.push(None);
+        }
+        for m in r.matches.iter().filter(|m| m.clip_info.has_video) {
+            let Some(p) = m.reference.as_deref().and_then(pos) else { continue };
+            let s = p + m.offset;
+            let long = m.clip_info.duration * (1.0 + m.drift_ppm * 1e-6);
+            v.push(Source { path: m.clip.clone(), info: m.clip_info.clone(), camera: Some(0), start: s, rate: 1.0 / (1.0 + m.drift_ppm * 1e-6), from: s, to: s + long });
+            keys.push(Some(camera_key(&m.clip, &m.clip_info)));
+        }
+        Scene { sources: v, ..Default::default() }.finish(keys)
+    }
+
+    /// From a synced timeline saved as XML (Final Cut Pro 7 XML: PluralEyes, Premiere, Resolve).
+    /// `find` gives a file's details, or None if it isn't there.
+    pub fn from_xml(xml: &str, find: &mut dyn FnMut(&str) -> Option<MediaInfo>) -> Result<Scene, Error> {
+        let opt = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
+        let doc = roxmltree::Document::parse_with_options(xml.trim_start_matches('\u{feff}'), opt).map_err(|e| Error::Other(format!("This XML can't be read: {e}")))?;
+        let child = |n: roxmltree::Node, t: &str| n.children().find(|c| c.has_tag_name(t)).and_then(|c| c.text()).map(|s| s.trim().to_string());
+        let fps = |n: roxmltree::Node| -> Option<f64> {
+            let r = n.children().find(|c| c.has_tag_name("rate"))?;
+            let tb: f64 = child(r, "timebase")?.parse().ok()?;
+            Some(if child(r, "ntsc").is_some_and(|v| v.eq_ignore_ascii_case("true")) { tb * 1000.0 / 1001.0 } else { tb })
+        };
+        // the timeline with the most clips on it
+        let seq = doc
+            .descendants()
+            .filter(|n| n.has_tag_name("sequence"))
+            .max_by_key(|s| s.descendants().filter(|c| c.has_tag_name("clipitem")).count())
+            .ok_or_else(|| Error::Other("There is no timeline in this XML. Export it as Final Cut Pro XML.".into()))?;
+        let rate = fps(seq).unwrap_or(25.0);
+        let mut files: BTreeMap<String, String> = BTreeMap::new();
+        for f in doc.descendants().filter(|n| n.has_tag_name("file")) {
+            if let (Some(id), Some(u)) = (f.attribute("id"), child(f, "pathurl")) {
+                files.insert(id.to_string(), url_path(&u));
+            }
+        }
+        let mut infos: BTreeMap<String, Option<MediaInfo>> = BTreeMap::new();
+        let (mut v, mut keys, mut missing): (Vec<Source>, Vec<Option<String>>, Vec<String>) = Default::default();
+        for kind in ["video", "audio"] {
+            for t in seq.children().filter(|n| n.has_tag_name("media")).flat_map(|m| m.children()).filter(|n| n.has_tag_name(kind)).flat_map(|m| m.children()).filter(|n| n.has_tag_name("track")) {
+                for c in t.children().filter(|n| n.has_tag_name("clipitem")) {
+                    if child(c, "enabled").is_some_and(|e| e.eq_ignore_ascii_case("false")) {
+                        continue;
+                    }
+                    let num = |k: &str| child(c, k).and_then(|x| x.parse::<f64>().ok());
+                    let (Some(s), Some(e), Some(i)) = (num("start"), num("end"), num("in")) else { continue };
+                    let Some(path) = c.children().find(|n| n.has_tag_name("file")).and_then(|f| f.attribute("id")).and_then(|id| files.get(id)).cloned() else { continue };
+                    if s < 0.0 || e <= s {
+                        continue;
+                    }
+                    let info = infos.entry(path.clone()).or_insert_with(|| find(&path)).clone();
+                    let Some((path, info)) = info.map(|i| (if i.path.is_empty() { path.clone() } else { i.path.clone() }, i)) else {
+                        if !missing.contains(&path) {
+                            missing.push(path);
+                        }
+                        continue;
+                    };
+                    // a camera's own sound comes with its picture
+                    if (kind == "video") != info.has_video {
+                        continue;
+                    }
+                    let (from, to) = (s / rate, e / rate);
+                    let start = from - i / fps(c).unwrap_or(rate);
+                    // stereo recordings are listed once per channel
+                    if v.iter().any(|x: &Source| x.path == path && (x.start - start).abs() < 0.05 && x.from < to && from < x.to) {
+                        continue;
+                    }
+                    let to = to.min(start + info.duration);
+                    if to - from < 0.1 {
+                        continue;
+                    }
+                    keys.push((kind == "video").then(|| camera_key(&path, &info)));
+                    v.push(Source { path, info, camera: None, start, rate: 1.0, from, to });
+                }
+            }
+        }
+        if v.iter().all(|s| !s.info.has_video) {
+            return Err(Error::Other(if missing.is_empty() { "No video clips were found on this timeline.".into() } else { format!("None of the {} clips on this timeline were found. Connect the drive they are on and try again.", missing.len()) }));
+        }
+        Ok(Scene { sources: v, missing, ..Default::default() }.finish(keys))
+    }
+
+    /// The file camera `cam` was recording at `t`.
+    pub fn shot(&self, cam: usize, t: f64) -> Option<usize> {
+        self.sources.iter().position(|s| s.camera == Some(cam) && t >= s.from - 1e-6 && t < s.to - 1e-6)
+    }
+
+    /// The best sound at `t`: the recorder, else the main camera's, else any camera's.
+    pub fn sound(&self, main: usize, t: f64) -> Option<usize> {
+        let has = |s: &Source| s.info.has_audio && t >= s.from - 1e-6 && t < s.to - 1e-6;
+        self.sources
+            .iter()
+            .position(|s| s.camera.is_none() && has(s))
+            .or_else(|| self.sources.iter().position(|s| s.camera == Some(main) && has(s)))
+            .or_else(|| self.sources.iter().position(has))
+    }
+
+    /// Next moment after `t` when some file starts or stops.
+    fn next_edge(&self, t: f64) -> f64 {
+        self.sources.iter().flat_map(|s| [s.from, s.to]).filter(|e| *e > t + 1e-6).fold(f64::MAX, f64::min)
+    }
+}
+
+/// Finds files an XML names by a path from another computer (F:/Shoot/cam/a.mp4) under the
+/// folders the user has: tries the named path, then ever shorter ends of it under each folder
+/// and its parents, and remembers what worked for the next file.
+#[derive(Default)]
+pub struct Relink {
+    roots: Vec<PathBuf>,
+    /// Folder in the XML -> folder here.
+    known: BTreeMap<String, PathBuf>,
+    index: Option<BTreeMap<String, Vec<PathBuf>>>,
+}
+
+impl Relink {
+    pub fn new(folders: &[PathBuf]) -> Relink {
+        let mut roots = Vec::new();
+        for f in folders {
+            for a in f.ancestors().take(3).filter(|a| a.parent().is_some()) {
+                if !roots.contains(&a.to_path_buf()) {
+                    roots.push(a.to_path_buf());
+                }
+            }
+        }
+        Relink { roots, ..Default::default() }
+    }
+
+    pub fn find(&mut self, named: &str) -> Option<PathBuf> {
+        let named = named.replace('\\', "/");
+        let (dir, name) = named.rsplit_once('/').unwrap_or(("", &named));
+        if Path::new(&named).is_file() {
+            return Some(PathBuf::from(&named));
+        }
+        if let Some(p) = self.known.get(dir).map(|d| d.join(name)).filter(|p| p.is_file()) {
+            return Some(p);
+        }
+        let parts: Vec<&str> = named.split('/').filter(|p| !p.is_empty()).collect();
+        for k in (1..=parts.len().min(5)).rev() {
+            let tail: PathBuf = parts[parts.len() - k..].iter().collect();
+            for r in &self.roots {
+                let p = r.join(&tail);
+                if p.is_file() {
+                    self.known.insert(dir.to_string(), p.parent()?.to_path_buf());
+                    return Some(p);
+                }
+            }
+        }
+        // last resort: anywhere below the chosen folder, if the name is unique there
+        let top = self.roots.first()?.clone();
+        let index = self.index.get_or_insert_with(|| {
+            let mut m: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
+            let mut todo = vec![(top, 0)];
+            let mut seen = 0;
+            while let Some((d, depth)) = todo.pop() {
+                for e in std::fs::read_dir(d).into_iter().flatten().flatten() {
+                    seen += 1;
+                    let Ok(t) = e.file_type() else { continue };
+                    if t.is_dir() && depth < 4 && seen < 50_000 {
+                        todo.push((e.path(), depth + 1));
+                    } else if t.is_file() {
+                        m.entry(e.file_name().to_string_lossy().to_uppercase()).or_default().push(e.path());
+                    }
+                }
+            }
+            m
+        });
+        let hits = index.get(&name.to_uppercase())?;
+        if hits.len() != 1 {
+            return None;
+        }
+        self.known.insert(dir.to_string(), hits[0].parent()?.to_path_buf());
+        Some(hits[0].clone())
+    }
+}
+
+fn url_path(u: &str) -> String {
+    let u = u.strip_prefix("file://localhost").or_else(|| u.strip_prefix("file://")).unwrap_or(u);
+    let b = u.as_bytes();
+    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
+    while i < b.len() {
+        let hex = (b[i] == b'%' && i + 2 < b.len()).then(|| std::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok())).flatten();
+        if let Some(v) = hex {
+            out.push(v);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    let p = String::from_utf8_lossy(&out).into_owned();
+    // "/C:/Shoot/a.mp4" on Windows
+    if p.len() > 3 && p.as_bytes()[2] == b':' && p.starts_with('/') { p[1..].to_string() } else { p }
+}
+
+// ------------------------------------------------------------------ watching
+
+/// What was seen in one file, two looks a second.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Watch {
+    /// Trouble at each look: 0 fine, 1 black, 2 out of focus, 3 camera moving fast, 4 empty shot.
+    pub bad: Vec<u8>,
+    /// Biggest face at each look: middle (0..1 across) and height (0..1); height 0 = none.
+    pub face: Vec<(f32, f32)>,
+}
+
+pub const WHY: [&str; 5] = ["", "Black or covered lens", "Out of focus", "Camera shaking, or someone in the way", "Empty shot, nothing happening"];
+
+pub type Faces<'a> = &'a (dyn Fn(u32, u32, &[u8]) -> Vec<[f32; 4]> + Sync);
+
+const LW: usize = 160;
+
+fn small(rgb: &[u8], w: usize, h: usize) -> (Vec<f32>, usize) {
+    let k = (w / LW).max(1);
+    let lh = h / k;
+    let mut o = vec![0f32; LW * lh];
+    for y in 0..lh {
+        for x in 0..LW {
+            let mut s = 0u32;
+            for yy in 0..k {
+                for xx in 0..k {
+                    let i = ((y * k + yy) * w + x * k + xx) * 3;
+                    s += rgb[i] as u32 * 77 + rgb[i + 1] as u32 * 150 + rgb[i + 2] as u32 * 29;
+                }
+            }
+            o[y * LW + x] = s as f32 / (256 * k * k) as f32;
+        }
+    }
+    (o, lh)
+}
+
+/// Fine detail: average of the strongest tenth of the edges, so a plain wall behind the
+/// speaker doesn't count as blur.
+fn detail(rgb: &[u8], w: usize, h: usize) -> f32 {
+    let y = |i: usize| rgb[i * 3 + 1] as f32;
+    let mut e: Vec<f32> = Vec::with_capacity(w * h / 4);
+    for yy in (1..h - 1).step_by(2) {
+        for xx in (1..w - 1).step_by(2) {
+            let i = yy * w + xx;
+            e.push((4.0 * y(i) - y(i - 1) - y(i + 1) - y(i - w) - y(i + w)).abs());
+        }
+    }
+    let n = e.len() / 10;
+    if n == 0 {
+        return 0.0;
+    }
+    e.select_nth_unstable_by(n, |a, b| b.total_cmp(a));
+    e[..n].iter().sum::<f32>() / n as f32
+}
+
+/// Fine detail against coarse detail. A sharp picture has plenty of both; when the lens is out
+/// of focus only the coarse part is left, whatever the light or the scene. 
+fn crispness(fine: f32, coarse: &[f32], h: usize) -> f32 {
+    let mut e: Vec<f32> = Vec::with_capacity(coarse.len());
+    for y in 1..h - 1 {
+        for x in 1..LW - 1 {
+            let i = y * LW + x;
+            e.push((4.0 * coarse[i] - coarse[i - 1] - coarse[i + 1] - coarse[i - LW] - coarse[i + LW]).abs());
+        }
+    }
+    let n = e.len() / 10;
+    e.select_nth_unstable_by(n, |a, b| b.total_cmp(a));
+    fine / (e[..n].iter().sum::<f32>() / n as f32).max(4.0)
+}
+
+/// How far the background moved between two looks, as a fraction of the width: blocks around
+/// the edge of the picture are followed, and most of them have to agree (so a preacher walking
+/// or waving isn't taken for the camera moving). None = the view changed too much to follow.
+fn camera_move(a: &[f32], b: &[f32], h: usize) -> Option<f32> {
+    const B: usize = 24;
+    const R: i32 = 22;
+    let spots = [(24, 23), (70, 23), (112, 23), (24, h / 2 - 12), (112, h / 2 - 12), (24, h.saturating_sub(47)), (112, h.saturating_sub(47))];
+    let (mut moves, mut lost) = (Vec::new(), 0);
+    for (x0, y0) in spots {
+        if y0 + B + R as usize >= h || y0 < R as usize {
+            continue;
+        }
+        let px = |m: &[f32], x: i32, y: i32| m[y as usize * LW + x as usize];
+        let mean = (0..B * B).map(|i| a[(y0 + i / B) * LW + x0 + i % B]).sum::<f32>() / (B * B) as f32;
+        let rough = (0..B * B).map(|i| (a[(y0 + i / B) * LW + x0 + i % B] - mean).abs()).sum::<f32>() / (B * B) as f32;
+        if rough < 4.0 {
+            continue; // nothing to hold on to
+        }
+        let sad = |dx: i32, dy: i32| -> f32 {
+            let mut s = 0.0;
+            for y in (0..B as i32).step_by(2) {
+                for x in (0..B as i32).step_by(2) {
+                    s += (a[(y0 as i32 + y) as usize * LW + (x0 as i32 + x) as usize] - px(b, x0 as i32 + x + dx, y0 as i32 + y + dy)).abs();
+                }
+            }
+            s / (B * B / 4) as f32
+        };
+        let stay = sad(0, 0);
+        if stay < rough * 0.35 {
+            moves.push((0i32, 0i32));
+            continue;
+        }
+        let mut best = (stay, 0, 0);
+        for dy in -R..=R {
+            for dx in -R..=R {
+                let v = sad(dx, dy);
+                if v < best.0 {
+                    best = (v, dx, dy);
+                }
+            }
+        }
+        if best.0 > rough * 0.65 { lost += 1 } else { moves.push((best.1, best.2)) }
+    }
+    if lost > moves.len() {
+        return None;
+    }
+    if moves.len() < 2 {
+        return Some(0.0);
+    }
+    let mut dx: Vec<i32> = moves.iter().map(|m| m.0).collect();
+    let mut dy: Vec<i32> = moves.iter().map(|m| m.1).collect();
+    dx.sort();
+    dy.sort();
+    let (mx, my) = (dx[dx.len() / 2], dy[dy.len() / 2]);
+    let agree = moves.iter().filter(|m| (m.0 - mx).abs() <= 3 && (m.1 - my).abs() <= 3).count();
+    Some(if agree * 2 > moves.len() { ((mx * mx + my * my) as f32).sqrt() / LW as f32 } else { 0.0 })
+}
+
+/// Look through one file (or its light copy, `play`) between `a` and `b` seconds.
+pub fn watch(tools: &Tools, play: &Path, info: &MediaInfo, a: f64, b: f64, faces: Faces, cancel: &AtomicBool, progress: &mut dyn FnMut(f64)) -> Result<Watch, Error> {
+    let n = ((info.duration / SLOT).ceil() as usize).max(1);
+    let mut w = Watch { bad: vec![0; n], face: vec![(0.5, 0.0); n] };
+    let (fw, fh) = (640usize, (640.0 * info.height.max(16) as f64 / info.width.max(16) as f64 / 2.0).round() as usize * 2);
+    let first = (a.max(0.0) / SLOT).floor() as usize;
+    let last = ((b.min(info.duration) / SLOT).ceil() as usize).min(n);
+    let mut sharp = vec![0f32; n];
+    let mut moved: Vec<Option<f32>> = vec![Some(0.0); n];
+    let mut busy = vec![f32::MAX; n];
+    let mut crisp = vec![1f32; n];
+    // key frames only: many times faster, and cameras write one or two a second
+    for keys_only in [true, false] {
+        let mut cmd = tools.ffmpeg_cmd();
+        if keys_only {
+            cmd.args(["-skip_frame", "nokey"]);
+        }
+        cmd.args(["-ss", &format!("{:.3}", first as f64 * SLOT), "-t", &format!("{:.3}", (last - first).max(1) as f64 * SLOT)]).arg("-i").arg(play);
+        cmd.args(["-an", "-sn", "-dn", "-vf", &format!("fps={}:start_time=0,scale={fw}:{fh}:flags=area,format=rgb24", 1.0 / SLOT), "-f", "rawvideo", "-"]);
+        let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        let mut out = child.stdout.take().unwrap();
+        let mut buf = vec![0u8; fw * fh * 3];
+        let mut prev: Option<(Vec<f32>, usize)> = None;
+        let (mut k, mut same, mut fresh) = (first, 0usize, 0usize);
+        let mut last_face = (0.5f32, 0.0f32);
+        while k < last && out.read_exact(&mut buf).is_ok() {
+            if cancel.load(Ordering::Relaxed) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(Error::Cancelled);
+            }
+            let (g, lh) = small(&buf, fw, fh);
+            let gap = prev.as_ref().map(|p| k - p.1).unwrap_or(1);
+            let repeat = prev.as_ref().is_some_and(|p| p.0.iter().zip(&g).all(|(x, y)| (x - y).abs() < 0.02));
+            if repeat {
+                // the same key frame again: nothing new was seen
+                same += 1;
+                sharp[k] = sharp[k - 1];
+                busy[k] = busy[k - 1];
+                crisp[k] = crisp[k - 1];
+                w.bad[k] = if w.bad[k - 1] == 1 { 1 } else { 0 };
+                w.face[k] = last_face;
+            } else {
+                fresh += 1;
+                let mean = g.iter().sum::<f32>() / g.len() as f32;
+                let bright = g.iter().filter(|v| **v > 40.0).count();
+                if mean < 14.0 && bright < g.len() / 100 {
+                    w.bad[k] = 1;
+                }
+                sharp[k] = detail(&buf, fw, fh);
+                crisp[k] = crispness(sharp[k], &g, lh);
+                if let Some(p) = &prev {
+                    // anything moving: how much the most changed twentieth of the picture changed
+                    let mut d: Vec<f32> = p.0.iter().zip(&g).map(|(x, y)| (x - y).abs()).collect();
+                    let i = d.len() * 19 / 20;
+                    d.select_nth_unstable_by(i, f32::total_cmp);
+                    busy[k] = d[i];
+                    // looks more than a second apart can't be followed
+                    moved[k] = if gap > 2 { Some(0.0) } else { camera_move(&p.0, &g, lh).map(|m| m / gap as f32) };
+                }
+                if (k - first) % 4 == 0 || last_face.1 == 0.0 && (k - first) % 2 == 0 {
+                    last_face = faces(fw as u32, fh as u32, &buf).into_iter().max_by(|x, y| x[3].total_cmp(&y[3])).map(|f| (f[0] + f[2] / 2.0, f[3])).unwrap_or((0.5, 0.0));
+                }
+                w.face[k] = last_face;
+                prev = Some((g, k));
+            }
+            k += 1;
+            if k % 20 == 0 {
+                progress((k - first) as f64 / (last - first).max(1) as f64);
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+        // the last look can fall just past the final frame
+        while k > first && k < last {
+            sharp[k] = sharp[k - 1];
+            crisp[k] = crisp[k - 1];
+            busy[k] = busy[k - 1];
+            w.bad[k] = w.bad[k - 1];
+            w.face[k] = w.face[k - 1];
+            k += 1;
+        }
+        // few key frames (screen recordings, edited files): look again properly
+        if !keys_only || fresh * 3 >= same || last - first < 6 {
+            break;
+        }
+        w.bad.iter_mut().for_each(|b| *b = 0);
+        moved.iter_mut().for_each(|m| *m = Some(0.0));
+    }
+    // out of focus = far less detail than this camera usually shows around that time
+    for k in first..last {
+        let (i, j) = (k.saturating_sub(90).max(first), (k + 90).min(last));
+        let mut v: Vec<f32> = (i..j).filter(|x| w.bad[*x] != 1).map(|x| sharp[x]).collect();
+        if v.is_empty() {
+            continue;
+        }
+        v.sort_by(f32::total_cmp);
+        // in a short clip the sharp part may be the smaller part
+        let usual = if v.len() < 16 { v[v.len() * 4 / 5] } else { v[v.len() / 2] };
+        if w.bad[k] == 0 && (sharp[k] < usual * 0.42 || crisp[k] < 0.28) {
+            w.bad[k] = 2;
+        }
+    }
+    // a gimbal or handheld camera moves all the time; only much more than its usual is trouble
+    let mut m: Vec<f32> = (first..last).filter_map(|k| moved[k]).collect();
+    m.sort_by(f32::total_cmp);
+    let usual = m.get(m.len() * 3 / 4).copied().unwrap_or(0.0);
+    let limit = (usual * 3.0).max(0.11);
+    for k in first..last {
+        if w.bad[k] == 0 && moved[k].map(|v| v > limit).unwrap_or(usual < 0.03) {
+            w.bad[k] = 3;
+            // the look before is usually already moving
+            if k > first && w.bad[k - 1] == 0 {
+                w.bad[k - 1] = 3;
+            }
+        }
+    }
+    // the person has left and the camera is still rolling on an empty set
+    if w.face.iter().any(|f| f.1 > 0.0) {
+        let still = |k: usize| w.face[k].1 == 0.0 && busy[k] < 20.0;
+        let mut k = first;
+        while k < last {
+            let i = k;
+            while k < last && still(k) {
+                k += 1;
+            }
+            // long enough not to be a held detail shot
+            if (k - i) as f64 * SLOT >= 5.0 {
+                w.bad[i..k].iter_mut().filter(|b| **b == 0).for_each(|b| *b = 4);
+            }
+            k = k.max(i + 1);
+        }
+    }
+    if std::env::var_os("JOSHGRADE_DEBUG").is_some() {
+        for k in first..last {
+            eprintln!("{:6.1} sharp {:6.1} crisp {:.2} moved {:?} busy {:.1} face {:?} -> {}", k as f64 * SLOT, sharp[k], crisp[k], moved[k], busy[k], w.face[k], w.bad[k]);
+        }
+    }
+    progress(1.0);
+    Ok(w)
+}
+
+// ------------------------------------------------------------------ deciding
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct PlanOptions {
+    /// "calm", "normal" or "fast".
+    pub pace: String,
+    /// Take out stretches where no camera has a usable picture (and nobody is speaking).
+    pub remove_bad: bool,
+    /// Take out silences longer than this many seconds (0 = keep them).
+    pub silence: f64,
+    /// The main camera; None = worked out from the shots.
+    pub main: Option<usize>,
+    /// Cameras not to use.
+    pub off: Vec<usize>,
+    /// Sections to use (index into Scene::sections); empty = every synced one.
+    pub sections: Vec<usize>,
+}
+impl Default for PlanOptions {
+    fn default() -> Self {
+        PlanOptions { pace: "normal".into(), remove_bad: true, silence: 2.5, main: None, off: vec![], sections: vec![] }
+    }
+}
+
+/// One shot in the finished video.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Cut {
+    pub start: f64,
+    pub end: f64,
+    pub camera: usize,
+    /// Where the face is, left to right, for a tall crop.
+    #[serde(default)]
+    pub focus: Option<f32>,
+    /// Something to look at: the picture has trouble here but was kept.
+    #[serde(default)]
+    pub note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Removed {
+    pub start: f64,
+    pub end: f64,
+    pub why: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Plan {
+    pub cuts: Vec<Cut>,
+    pub removed: Vec<Removed>,
+    pub main: usize,
+}
+
+/// Loudness of the chosen sound along the shared clock (10 a second), for the kept sections.
+pub fn listen(tools: &Tools, scene: &Scene, main: usize, sections: &[(f64, f64)], cancel: &AtomicBool) -> Vec<(f64, Vec<f32>)> {
+    let mut out = Vec::new();
+    for &(a, b) in sections {
+        let mut v = vec![0f32; ((b - a) * 10.0).ceil() as usize + 1];
+        let mut t = a;
+        while t < b - 0.05 {
+            if cancel.load(Ordering::Relaxed) {
+                return out;
+            }
+            let e = scene.next_edge(t).min(b);
+            if let Some(i) = scene.sound(main, t + 0.001) {
+                let s = &scene.sources[i];
+                let i0 = ((t - a) * 10.0).round() as usize;
+                let (mut sum, mut n, mut k) = (0f64, 0usize, i0);
+                let _ = ffmpeg::stream_audio(tools, Path::new(&s.path), 8000, Some(s.at(t)), Some((e - t) * s.rate), |c| {
+                    for x in c {
+                        sum += (*x as f64).powi(2);
+                        n += 1;
+                        if n == 800 {
+                            if let Some(o) = v.get_mut(k) {
+                                *o = (sum / 800.0).sqrt() as f32;
+                            }
+                            k += 1;
+                            sum = 0.0;
+                            n = 0;
+                        }
+                    }
+                });
+            }
+            t = e;
+        }
+        out.push((a, v));
+    }
+    out
+}
+
+struct Pace {
+    min: f64,
+    main_max: f64,
+    other_max: f64,
+}
+
+/// Choose the shots. `watched` = what was seen in each source (same order as scene.sources).
+pub fn plan(scene: &Scene, watched: &BTreeMap<usize, Watch>, sound: &[(f64, Vec<f32>)], o: &PlanOptions) -> Plan {
+    let nc = scene.cameras.len();
+    let pace = match o.pace.as_str() {
+        "calm" => Pace { min: 6.0, main_max: 34.0, other_max: 14.0 },
+        "fast" => Pace { min: 2.5, main_max: 8.0, other_max: 4.5 },
+        _ => Pace { min: 4.0, main_max: 17.0, other_max: 8.0 },
+    };
+    let sections: Vec<(f64, f64)> = scene.sections.iter().enumerate().filter(|(i, _)| if o.sections.is_empty() { !scene.extra.get(*i).copied().unwrap_or(false) || scene.extra.iter().all(|e| *e) } else { o.sections.contains(i) }).map(|x| *x.1).collect();
+    // what a camera shows at a moment: (trouble, face x, face height); None = not rolling
+    let see = |c: usize, t: f64| -> Option<(u8, f32, f32)> {
+        if o.off.contains(&c) {
+            return None;
+        }
+        let i = scene.shot(c, t)?;
+        let k = (scene.sources[i].at(t) / SLOT) as usize;
+        Some(watched.get(&i).and_then(|w| Some((*w.bad.get(k)?, w.face.get(k)?.0, w.face.get(k)?.1))).unwrap_or((0, 0.5, 0.0)))
+    };
+    // the main camera: rolls the most and holds a steady view of a person
+    let main = o.main.filter(|m| *m < nc && !o.off.contains(m)).unwrap_or_else(|| {
+        let mut sc = vec![0f32; nc];
+        for &(a, b) in &sections {
+            let mut t = a + SLOT / 2.0;
+            while t < b {
+                for (c, s) in sc.iter_mut().enumerate() {
+                    if let Some((bad, _, face)) = see(c, t) {
+                        *s += if bad > 0 { 0.2 } else { 1.0 + if (0.10..0.7).contains(&face) { 0.35 } else { 0.0 } };
+                    }
+                }
+                t += SLOT;
+            }
+        }
+        (0..nc).max_by(|a, b| sc[*a].total_cmp(&sc[*b]).then(b.cmp(a))).unwrap_or(0)
+    });
+
+    // how loud speech and the room are here
+    let mut all: Vec<f32> = sound.iter().flat_map(|s| s.1.iter().copied()).filter(|v| *v > 1e-5).collect();
+    all.sort_by(f32::total_cmp);
+    let q = |f: f32| all.get((all.len() as f32 * f) as usize).copied().unwrap_or(0.0);
+    let (room, voice) = (q(0.08), q(0.85));
+    let quiet = if voice > room * 2.5 { (room * voice).sqrt().min(voice * 0.22).max(room * 1.3) } else { 0.0 };
+    let level = |t: f64| -> f32 {
+        sound.iter().rev().find(|s| t >= s.0).and_then(|s| s.1.get(((t - s.0) * 10.0) as usize)).copied().unwrap_or(0.0)
+    };
+    let silent = |t: f64| level(t) < quiet;
+
+    let mut out = Plan { main, ..Default::default() };
+    for &(a, b) in &sections {
+        let n = ((b - a) / SLOT).ceil() as usize;
+        let mid = |k: usize| (a + (k as f64 + 0.5) * SLOT).min(b - 0.01);
+        let seen: Vec<Vec<Option<(u8, f32, f32)>>> = (0..n).map(|k| (0..nc).map(|c| see(c, mid(k))).collect()).collect();
+        let talk: Vec<bool> = (0..n).map(|k| (0..5).any(|j| !silent(a + (k as f64 + j as f64 / 5.0) * SLOT))).collect();
+        // ---- what goes out
+        let mut drop: Vec<Option<&'static str>> = vec![None; n];
+        for k in 0..n {
+            if seen[k].iter().all(|s| s.is_none()) {
+                drop[k] = Some("No camera rolling");
+            }
+        }
+        let runs = |f: &dyn Fn(usize) -> bool| -> Vec<(usize, usize)> {
+            let (mut v, mut s) = (Vec::new(), None);
+            for k in 0..=n {
+                match (k < n && f(k), s) {
+                    (true, None) => s = Some(k),
+                    (false, Some(x)) => {
+                        v.push((x, k));
+                        s = None;
+                    }
+                    _ => {}
+                }
+            }
+            v
+        };
+        if o.silence > 0.0 {
+            for (i, j) in runs(&|k| !talk[k]) {
+                if (j - i) as f64 * SLOT >= o.silence {
+                    // leave a breath on each side of the words
+                    let (x, y) = (if i == 0 { 0 } else { i + 1 }, if j == n { n } else { j.saturating_sub(1) });
+                    for d in drop.iter_mut().take(y).skip(x) {
+                        d.get_or_insert("Long silence");
+                    }
+                }
+            }
+        }
+        if o.remove_bad {
+            for (i, j) in runs(&|k| seen[k].iter().flatten().next().is_some() && seen[k].iter().flatten().all(|s| s.0 > 0)) {
+                let words = (i..j).filter(|k| talk[*k]).count();
+                let black = (i..j).all(|k| seen[k].iter().flatten().all(|s| s.0 == 1));
+                // speech is worth more than a steady picture, except when it is only a camera
+                // being started, stopped or carried
+                let edge = i == 0 || j == n || drop[i.saturating_sub(1)].is_some() || drop[j.min(n - 1)].is_some();
+                if words * 3 <= (j - i) || black && words * 2 <= (j - i) || edge && (j - i) as f64 * SLOT <= 4.0 {
+                    let kind = seen[(i + j) / 2].iter().flatten().map(|s| s.0).max().unwrap_or(0) as usize;
+                    for d in drop.iter_mut().take(j).skip(i) {
+                        d.get_or_insert(WHY[kind.clamp(1, 4)]);
+                    }
+                }
+            }
+        }
+        // scraps left between two removed parts aren't worth a shot
+        for (i, j) in runs(&|k| drop[k].is_none()) {
+            if ((j - i) as f64) * SLOT < 1.5 && !(i == 0 && j == n) {
+                let why = if i > 0 { drop[i - 1] } else { drop[j.min(n - 1)] };
+                drop[i..j].iter_mut().for_each(|d| *d = why);
+            }
+        }
+        for (i, j) in runs(&|k| drop[k].is_some()) {
+            let mut x = i;
+            while x < j {
+                let mut y = x;
+                while y < j && drop[y] == drop[x] {
+                    y += 1;
+                }
+                out.removed.push(Removed { start: a + x as f64 * SLOT, end: (a + y as f64 * SLOT).min(b), why: drop[x].unwrap().into() });
+                x = y;
+            }
+        }
+        // ---- which camera (best sequence of shots over the kept moments)
+        let kept: Vec<usize> = (0..n).filter(|k| drop[*k].is_none()).collect();
+        let m = kept.len();
+        if m == 0 {
+            continue;
+        }
+        let joint: Vec<bool> = (0..m).map(|i| i > 0 && kept[i] != kept[i - 1] + 1).collect();
+        const NO: f32 = -1e6;
+        let value = |c: usize, k: usize| -> f32 {
+            match seen[k][c] {
+                None => NO,
+                Some((bad, _, face)) => {
+                    let mut v = if c == main { 0.10 } else { 0.0 };
+                    if bad > 0 {
+                        v -= 3.0;
+                    }
+                    if face > 0.06 {
+                        v += 0.05;
+                    }
+                    v
+                }
+            }
+        };
+        // running totals, so a whole shot is valued at once
+        let mut sum = vec![vec![0f64; m + 1]; nc];
+        let mut jumps = vec![0usize; m + 1];
+        for i in 0..m {
+            for (c, s) in sum.iter_mut().enumerate() {
+                s[i + 1] = s[i] + value(c, kept[i]) as f64;
+            }
+            jumps[i + 1] = jumps[i] + joint[i] as usize;
+        }
+        // a pause is a natural place to change; the middle of a word isn't
+        let calm: Vec<f32> = (0..m).map(|i| {
+            let t = a + kept[i] as f64 * SLOT;
+            let l = (0..3).map(|j| level(t + (j as f64 - 1.0) * 0.1)).fold(f32::MAX, f32::min);
+            if joint[i] { 1.2 } else if voice > 0.0 { (1.0 - l / (voice * 0.8).max(1e-6)).clamp(0.0, 1.0) } else { 0.3 }
+        }).collect();
+        let longest = ((90.0 / SLOT) as usize).min(m);
+        let mut best = vec![vec![(f64::MIN, usize::MAX, usize::MAX); nc]; m + 1]; // (score, from, previous camera)
+        for j in 1..=m {
+            for c in 0..nc {
+                let mut b0 = (f64::MIN, usize::MAX, usize::MAX);
+                for l in 1..=longest.min(j) {
+                    let i = j - l;
+                    let v = sum[c][j] - sum[c][i];
+                    if v < -1e5 {
+                        break; // this camera wasn't rolling
+                    }
+                    let len = l as f64 * SLOT;
+                    let cap = if c == main { pace.main_max } else { pace.other_max };
+                    let mut s = v - (jumps[j] - jumps[(i + 1).min(j)]) as f64 * 1.6;
+                    if len < pace.min {
+                        // very short shots only to escape a bad picture or a camera stopping
+                        s -= (pace.min - len) / pace.min * 4.0 + 1.0;
+                    }
+                    if len > cap {
+                        s -= ((len - cap) / cap).powf(1.4) * 5.0;
+                    }
+                    if i == 0 {
+                        let s = s + if c == main { 0.6 } else { 0.0 };
+                        if s > b0.0 {
+                            b0 = (s, 0, usize::MAX);
+                        }
+                    } else {
+                        for (p, bp) in best[i].iter().enumerate() {
+                            if bp.0 == f64::MIN {
+                                continue;
+                            }
+                            // staying on one camera is only a new shot if there is no other choice
+                            let change = if p == c { -2.4 } else { calm[i] as f64 * 1.6 - 1.3 };
+                            if bp.0 + s + change > b0.0 {
+                                b0 = (bp.0 + s + change, i, p);
+                            }
+                        }
+                    }
+                }
+                best[j][c] = b0;
+            }
+        }
+        let mut shots: Vec<(usize, usize, usize)> = Vec::new();
+        let mut c = (0..nc).max_by(|x, y| best[m][*x].0.total_cmp(&best[m][*y].0)).unwrap();
+        let mut j = m;
+        while j > 0 {
+            let (_, i, p) = best[j][c];
+            if i == usize::MAX {
+                break;
+            }
+            shots.push((i, j, c));
+            j = i;
+            if p != usize::MAX {
+                c = p;
+            }
+        }
+        shots.reverse();
+        // a shot that runs over a removed part becomes two cuts of the same camera
+        let time = |k: usize| a + k as f64 * SLOT;
+        let first_cut = out.cuts.len();
+        for (i, j, c) in shots {
+            let mut x = i;
+            while x < j {
+                let mut y = x + 1;
+                while y < j && !joint[y] {
+                    y += 1;
+                }
+                out.cuts.push(Cut { start: time(kept[x]), end: time(kept[y - 1] + 1).min(b), camera: c, focus: None, note: None });
+                x = y;
+            }
+        }
+        // slide each change of camera to the quietest moment close by
+        for x in first_cut + 1..out.cuts.len() {
+            let (l, r) = (out.cuts[x - 1].clone(), out.cuts[x].clone());
+            if (l.end - r.start).abs() > 1e-6 {
+                continue;
+            }
+            let ok = |t: f64| t > l.start + 1.0 && t < r.end - 1.0 && scene.shot(l.camera, t - 0.02).is_some() && scene.shot(r.camera, t).is_some()
+                // never slide a cut into a bad stretch
+                && !(t > r.start && see(l.camera, t - 0.02).is_some_and(|s| s.0 > 0)) && !(t < r.start && see(r.camera, t).is_some_and(|s| s.0 > 0));
+            let t = (-6..=6).map(|d| r.start + d as f64 * 0.1).filter(|t| ok(*t)).min_by(|p, q| (level(*p) + (p - r.start).abs() as f32 * voice * 0.15).total_cmp(&(level(*q) + (q - r.start).abs() as f32 * voice * 0.15)));
+            if let Some(t) = t {
+                out.cuts[x - 1].end = t;
+                out.cuts[x].start = t;
+            }
+        }
+    }
+    describe(scene, watched, &mut out.cuts);
+    out
+}
+
+/// Fill in each cut's face position and any trouble in it (also after the user changes a camera).
+pub fn describe(scene: &Scene, watched: &BTreeMap<usize, Watch>, cuts: &mut [Cut]) {
+    for c in cuts {
+        let (mut xs, mut bad, mut n) = (Vec::new(), [0usize; 5], 0usize);
+        let mut t = c.start + 0.05;
+        while t < c.end {
+            if let Some(i) = scene.shot(c.camera, t) {
+                if let Some(w) = watched.get(&i) {
+                    let k = (scene.sources[i].at(t) / SLOT) as usize;
+                    n += 1;
+                    bad[w.bad.get(k).copied().unwrap_or(0).min(4) as usize] += 1;
+                    if let Some(f) = w.face.get(k).filter(|f| f.1 > 0.0) {
+                        xs.push(f.0);
+                    }
+                }
+            }
+            t += SLOT;
+        }
+        xs.sort_by(f32::total_cmp);
+        c.focus = xs.get(xs.len() / 2).copied();
+        let worst = (1..5).max_by_key(|k| bad[*k]).unwrap();
+        c.note = (bad[worst] >= 2 && bad[worst] * 4 >= n).then(|| WHY[worst].to_string());
+    }
+}
+
+/// The unusable parts of a single clip, for the Edit tab: (start, end, why). Speech is kept.
+pub fn bad_parts(w: &Watch, loud: &[f32], duration: f64) -> Vec<Removed> {
+    let mut v: Vec<f32> = loud.iter().copied().filter(|x| *x > 1e-5).collect();
+    v.sort_by(f32::total_cmp);
+    let q = |f: f32| v.get((v.len() as f32 * f) as usize).copied().unwrap_or(0.0);
+    let (room, voice) = (q(0.08), q(0.85));
+    let quiet = if voice > room * 2.5 { (room * voice).sqrt() } else { f32::MAX };
+    let mut out = Vec::new();
+    let mut k = 0;
+    while k < w.bad.len() {
+        if w.bad[k] == 0 {
+            k += 1;
+            continue;
+        }
+        let i = k;
+        let mut kinds = [0usize; 5];
+        while k < w.bad.len() && w.bad[k] > 0 {
+            kinds[w.bad[k].min(4) as usize] += 1;
+            k += 1;
+        }
+        let (a, b) = (i as f64 * SLOT, (k as f64 * SLOT).min(duration));
+        let part = &loud[((a * 10.0) as usize).min(loud.len())..((b * 10.0) as usize).min(loud.len())];
+        let talk = part.iter().filter(|x| **x > quiet).count() * 3 > part.len();
+        let edge = a < 0.6 || b > duration - 0.6;
+        if b - a >= 0.5 && (!talk || edge && b - a <= 4.0) {
+            let worst = (1..5).max_by_key(|x| kinds[*x]).unwrap();
+            out.push(Removed { start: a, end: b, why: WHY[worst].into() });
+        }
+    }
+    out
+}
+
+// ------------------------------------------------------------------ rendering
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct RenderSpec {
+    pub cuts: Vec<Cut>,
+    pub main: usize,
+    pub tall: bool,
+    /// Clean the voice (always levelled for online).
+    pub voice: bool,
+    pub lowers: Vec<Lower>,
+    /// A .cube file for each cut (same order), or empty.
+    pub luts: Vec<Option<String>>,
+    pub draft: bool,
+}
+
+pub fn size(scene: &Scene, spec: &RenderSpec) -> (u32, u32) {
+    let big = scene.sources.iter().filter(|s| s.camera == Some(spec.main)).map(|s| s.info.width.max(s.info.height)).max().unwrap_or(1920);
+    let (l, s) = if spec.draft { (960, 540) } else if big >= 3840 { (3840, 2160) } else if big >= 1900 { (1920, 1080) } else { (1280, 720) };
+    if spec.tall { (s.min(1080), l.min(1920)) } else { (l, s) }
+}
+
+/// Pieces of sound for the finished video: (source or silence, shared start, length), in order.
+fn sound_pieces(scene: &Scene, spec: &RenderSpec, n_frames: &[usize], fps: f64) -> Vec<(Option<usize>, f64, f64)> {
+    let mut v: Vec<(Option<usize>, f64, f64)> = Vec::new();
+    for (c, n) in spec.cuts.iter().zip(n_frames) {
+        let (mut t, end) = (c.start, c.start + *n as f64 / fps);
+        while t < end - 1e-6 {
+            let e = scene.next_edge(t).min(end);
+            let s = scene.sound(spec.main, t + 1e-4);
+            match v.last_mut() {
+                // runs straight on from the last piece: one piece, no seam under a camera change
+                Some(l) if l.0 == s && (l.1 + l.2 - t).abs() < 0.6 / fps => l.2 += e - t,
+                _ => v.push((s, t, e - t)),
+            }
+            t = e;
+        }
+    }
+    v
+}
+
+/// Cuts moved to whole frames, so picture and sound are cut at exactly the same moment.
+fn snap(cuts: &[Cut], fps: f64) -> Vec<Cut> {
+    let q = |t: f64| (t * fps).round() / fps;
+    cuts.iter().map(|c| Cut { start: q(c.start), end: q(c.end).max(q(c.start) + 1.0 / fps), ..c.clone() }).collect()
+}
+
+/// Frames each cut gets, so rounding never adds up over a long video.
+fn frames(cuts: &[Cut], fps: f64) -> Vec<usize> {
+    let (mut t, mut done) = (0.0, 0usize);
+    cuts.iter()
+        .map(|c| {
+            t += c.end - c.start;
+            let f = (t * fps).round() as usize;
+            let n = f.saturating_sub(done).max(1);
+            done += n;
+            n
+        })
+        .collect()
+}
+
+pub fn render(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Path>, out: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<PathBuf, Error> {
+    if spec.cuts.is_empty() {
+        return Err(Error::Other("There is nothing to export: every part was removed.".into()));
+    }
+    let (w, h) = size(scene, spec);
+    let lead = scene.shot(spec.main, spec.cuts[0].start).or_else(|| scene.sources.iter().position(|s| s.camera == Some(spec.main))).or_else(|| scene.sources.iter().position(|s| s.camera.is_some())).ok_or_else(|| Error::Other("No camera clips.".into()))?;
+    let info = &scene.sources[lead].info;
+    // slow-motion files don't set the speed of the whole video
+    let ok = info.fps() > 1.0 && info.fps() < 61.0;
+    let (fps, fps_s) = if spec.draft { (25.0, "25".to_string()) } else if ok { (info.fps(), format!("{}/{}", info.fps_num, info.fps_den)) } else { (25.0, "25".into()) };
+    let spec = &RenderSpec { cuts: snap(&spec.cuts, fps), ..spec.clone() };
+    let nf = frames(&spec.cuts, fps);
+    let total = nf.iter().sum::<usize>() as f64 / fps;
+
+    static N: AtomicU64 = AtomicU64::new(0);
+    // beside the result, not on a small system disk
+    let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or(std::env::current_dir()?);
+    std::fs::create_dir_all(&parent)?;
+    let work = parent.join(format!(".joshgrade-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&work)?;
+    let r = pieces(tools, scene, spec, fonts, out, cancel, progress, &work, (w, h), (fps, &fps_s), &nf, total);
+    let _ = std::fs::remove_dir_all(&work);
+    if r.is_err() {
+        let _ = std::fs::remove_file(out);
+    }
+    r.map(|_| out.to_path_buf())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pieces(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Path>, out: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(f32), work: &Path, (w, h): (u32, u32), (fps, fps_s): (f64, &str), nf: &[usize], total: f64) -> Result<(), Error> {
+    let fd = match fonts {
+        Some(p) => p.to_path_buf(),
+        None => {
+            crate::kinetic::write_fonts(work)?;
+            work.to_path_buf()
+        }
+    };
+    let codec = if spec.draft { vec!["-c:v".into(), "libx264".into(), "-preset".into(), "ultrafast".into(), "-crf".into(), "26".into()] } else { video_codec(tools, w, h, fps) };
+    // ---- picture, one shot at a time: steady memory however long the video is
+    let mut list = String::new();
+    let mut done = 0usize;
+    let all: usize = nf.iter().sum();
+    for (k, (c, n)) in spec.cuts.iter().zip(nf).enumerate() {
+        // a shot can run over two files of the same camera (cameras split long recordings)
+        let (mut t, mut left, mut part) = (c.start, *n, 0);
+        while left > 0 {
+            let here = scene.shot(c.camera, t + 0.25 / fps).or_else(|| scene.shot(c.camera, t + 1.0 / fps));
+            let room = here.map(|i| ((scene.sources[i].to - t) * fps).round().max(1.0) as usize).unwrap_or(left);
+            // a gap of a few frames between two files is held on the last picture
+            let take = if left.saturating_sub(room) < 6 { left } else { room.min(left) };
+            let name = format!("v{k}_{part}.mp4");
+            let mut cmd = tools.ffmpeg_cmd();
+            cmd.arg("-y");
+            let mut vf = String::new();
+            if let Some(i) = here {
+                let s = &scene.sources[i];
+                cmd.args(["-ss", &format!("{:.4}", s.at(t)), "-t", &format!("{:.4}", (take as f64 / fps + 0.5) * s.rate)]).arg("-i").arg(&s.path);
+                let x = c.focus.unwrap_or(0.5);
+                vf.push_str(&format!("setpts=(PTS-STARTPTS)/{:.9},fps={fps_s},scale={w}:{h}:force_original_aspect_ratio=increase:flags=bicubic,crop={w}:{h}:'max(0,min(iw-ow,iw*{x:.4}-ow/2))':(ih-oh)/2,setsar=1,format=yuv420p,tpad=stop_mode=clone:stop_duration=2", s.rate));
+                if let Some(Some(l)) = spec.luts.get(k) {
+                    vf.push_str(&format!(",lut3d=file='{}':interp=tetrahedral,format=yuv420p", filter_path(l)));
+                }
+            } else {
+                cmd.args(["-f", "lavfi", "-i", &format!("color=c=black:s={w}x{h}:r={fps_s}")]);
+                vf.push_str("format=yuv420p,setsar=1");
+            }
+            let at = done as f64 / fps;
+            let shown = spec.lowers.iter().any(|l| l.start < at + take as f64 / fps && l.start + l.len + 1.0 > at);
+            if shown {
+                let a = format!("l{k}_{part}.ass");
+                std::fs::write(work.join(&a), crate::kinetic::to_ass(&[], w, h) + &lower::to_ass_events(&spec.lowers, w, h, at))?;
+                vf.push_str(&format!(",ass={a}:fontsdir='{}'", filter_path(&fd.to_string_lossy())));
+            }
+            cmd.current_dir(work).args(["-an", "-sn", "-dn", "-vf", &vf, "-frames:v", &take.to_string()]).args(&codec);
+            // every piece encoded the same way, so they join without re-encoding
+            cmd.args(["-pix_fmt", "yuv420p", "-bf", "0", "-video_track_timescale", "90000"]).arg(&name);
+            let base = done as f32 / all as f32;
+            run_with_progress(cmd, take as f64 / fps, cancel, &mut |p| progress((base + p * take as f32 / all as f32) * 0.93))?;
+            list.push_str(&format!("file '{name}'\n"));
+            done += take;
+            left -= take;
+            t += take as f64 / fps;
+            part += 1;
+        }
+    }
+    std::fs::write(work.join("v.txt"), list)?;
+    // ---- sound
+    let snd = sound_pieces(scene, spec, nf, fps);
+    let mut clean: BTreeMap<usize, String> = BTreeMap::new();
+    if spec.voice {
+        for (s, t, d) in snd.iter().filter_map(|p| p.0.map(|s| (s, p.1, p.2))) {
+            clean.entry(s).or_insert_with(|| voice_chain(tools, Path::new(&scene.sources[s].path), &[(scene.sources[s].at(t), d.min(40.0))]) + ",");
+        }
+    }
+    let mut alist = String::new();
+    for (k, (s, t, d)) in snd.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(Error::Cancelled);
+        }
+        let samples = (d * 48000.0).round() as u64;
+        let mut cmd = tools.ffmpeg_cmd();
+        cmd.arg("-y");
+        let fade = (d / 4.0).min(0.012);
+        let af = match s {
+            Some(i) => {
+                let s = &scene.sources[*i];
+                cmd.args(["-ss", &format!("{:.5}", s.at(*t)), "-t", &format!("{:.4}", d * s.rate + 0.2)]).arg("-i").arg(&s.path);
+                let drift = if (s.rate - 1.0).abs() > 1e-7 { format!("asetrate={:.3},aresample=48000,", 48000.0 * s.rate) } else { String::new() };
+                format!("aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,{drift}{}apad,atrim=end_sample={samples},afade=t=in:d={fade:.4},afade=t=out:st={:.4}:d={fade:.4}", clean.get(i).map(String::as_str).unwrap_or(""), d - fade)
+            }
+            None => {
+                cmd.args(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]);
+                format!("atrim=end_sample={samples}")
+            }
+        };
+        cmd.current_dir(work).args(["-vn", "-sn", "-dn", "-map", "0:a:0", "-af", &af, "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le"]).arg(format!("a{k}.wav"));
+        ffmpeg::run(cmd, "Preparing the sound")?;
+        alist.push_str(&format!("file 'a{k}.wav'\n"));
+        progress(0.93 + 0.04 * (k + 1) as f32 / snd.len() as f32);
+    }
+    std::fs::write(work.join("a.txt"), alist)?;
+    // ---- join
+    let out_abs = if out.is_absolute() { out.to_path_buf() } else { std::env::current_dir()?.join(out) };
+    let mut cmd = tools.ffmpeg_cmd();
+    cmd.current_dir(work).args(["-y", "-f", "concat", "-safe", "0", "-i", "v.txt", "-f", "concat", "-safe", "0", "-i", "a.txt"]);
+    cmd.args(["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-af", LOUDNESS, "-c:a", "aac", "-b:a", if spec.draft { "128k" } else { "256k" }, "-ar", "48000", "-t", &format!("{total:.4}"), "-movflags", "+faststart"]).arg(&out_abs);
+    run_with_progress(cmd, total, cancel, &mut |p| progress(0.97 + 0.03 * p))
+}
+
+/// The cut as a timeline for Premiere Pro or DaVinci Resolve: shots on V1, sound on A1.
+pub fn cut_xml(scene: &Scene, cuts: &[Cut], main: usize) -> String {
+    let lead = scene.sources.iter().find(|s| s.camera == Some(main) && s.info.fps() > 1.0 && s.info.fps() < 61.0).or(scene.sources.iter().find(|s| s.camera.is_some()));
+    let Some(lead) = lead else { return String::new() };
+    let fps = if lead.info.fps() > 1.0 { lead.info.fps() } else { 25.0 };
+    let cuts = &snap(cuts, fps)[..];
+    let nf = frames(cuts, fps);
+    let spec = RenderSpec { cuts: cuts.to_vec(), main, ..Default::default() };
+    let mut video = Vec::new();
+    let mut at = 0usize;
+    for (c, n) in cuts.iter().zip(&nf) {
+        let (mut t, mut left) = (c.start, *n);
+        while left > 0 {
+            let here = scene.shot(c.camera, t + 0.25 / fps);
+            let room = here.map(|i| ((scene.sources[i].to - t) * fps).round().max(1.0) as usize).unwrap_or(left).min(left);
+            if let Some(i) = here {
+                video.push((i, at, room, scene.sources[i].at(t)));
+            }
+            at += room;
+            left -= room;
+            t += room as f64 / fps;
+        }
+    }
+    let mut audio = Vec::new();
+    let mut t = 0.0;
+    for (s, a, d) in sound_pieces(scene, &spec, &nf, fps) {
+        let (x, y) = ((t * fps).round() as usize, ((t + d) * fps).round() as usize);
+        if let Some(i) = s {
+            if y > x {
+                audio.push((i, x, y - x, scene.sources[i].at(a)));
+            }
+        }
+        t += d;
+    }
+    let infos: Vec<&MediaInfo> = scene.sources.iter().map(|s| &s.info).collect();
+    crate::export::shots_xml("JoshGrade Auto cut", &infos, &lead.info, &video, &audio, at)
+}
+
+// ------------------------------------------------------------------ checking an XML's sync
+
+/// Do two files really hear the same thing where the timeline says they overlap? Compares the
+/// loudness pattern of up to 40 s of the overlap. Some(false) = no; None = can't tell (no sound,
+/// or almost silent).
+pub fn same_moment(tools: &Tools, a: &Source, b: &Source) -> Option<bool> {
+    let (from, to) = (a.from.max(b.from), a.to.min(b.to));
+    if !a.info.has_audio || !b.info.has_audio || to - from < 1.5 {
+        return None;
+    }
+    let len = (to - from).min(40.0);
+    let t = (from + to - len) / 2.0;
+    let curve = |s: &Source| -> Option<Vec<f32>> {
+        let mut e = Vec::new();
+        let (mut lo, mut prev) = (0f32, 0f32);
+        let (mut sum, mut n) = (0f32, 0);
+        ffmpeg::stream_audio(tools, Path::new(&s.path), 8000, Some(s.at(t)), Some(len * s.rate), |c| {
+            for x in c {
+                // rumble below ~150 Hz differs between microphones
+                lo = 0.889 * (lo + x - prev);
+                prev = *x;
+                sum += lo * lo;
+                n += 1;
+                if n == 80 {
+                    e.push((sum / 80.0 + 1e-9).ln());
+                    sum = 0.0;
+                    n = 0;
+                }
+            }
+        })
+        .ok()?;
+        // louder or quieter than the half second around it
+        let k = e.len();
+        if k < 120 {
+            return None;
+        }
+        let f: Vec<f32> = (0..k).map(|i| { let r = &e[i.saturating_sub(25)..(i + 26).min(k)]; (e[i] - r.iter().sum::<f32>() / r.len() as f32).clamp(-3.0, 3.0) }).collect();
+        let sd = (f.iter().map(|v| v * v).sum::<f32>() / k as f32).sqrt();
+        (sd > 0.05).then(|| f.into_iter().map(|v| v / sd).collect())
+    };
+    let (x, y) = (curve(a)?, curve(b)?);
+    let n = x.len().min(y.len()) as i32;
+    let reach = 120.min(n / 2);
+    let c: Vec<f32> = (-reach..=reach)
+        .map(|d| {
+            let (i0, i1) = (0.max(-d), n.min(n - d));
+            (i0..i1).map(|i| x[i as usize] * y[(i + d) as usize]).sum::<f32>() / ((i1 - i0) as f32)
+        })
+        .collect();
+    let near = |i: usize| (i as i32 - reach).abs() <= 12;
+    let hit = c.iter().enumerate().filter(|x| near(x.0)).map(|x| *x.1).fold(f32::MIN, f32::max);
+    let far: Vec<f32> = c.iter().enumerate().filter(|x| (x.0 as i32 - reach).abs() > 25).map(|x| *x.1).collect();
+    let sd = (far.iter().map(|v| v * v).sum::<f32>() / far.len().max(1) as f32).sqrt().max(1e-6);
+    let top = far.iter().copied().fold(f32::MIN, f32::max);
+    if std::env::var_os("JOSHGRADE_DEBUG").is_some() {
+        eprintln!("same_moment {} {}: hit {hit:.3} noise {sd:.3} next {top:.3}", ffmpeg::file_name(Path::new(&a.path)), ffmpeg::file_name(Path::new(&b.path)));
+    }
+    Some(hit > 0.12 && hit > sd * 5.0 && hit > top * 1.25)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn info(path: &str, d: f64, video: bool) -> MediaInfo {
+        serde_json::from_value(serde_json::json!({"path": path, "duration": d, "has_video": video, "has_audio": true, "width": if video {1920} else {0}, "height": if video {1080} else {0},
+            "fps_num": if video {25} else {0}, "fps_den": 1, "audio_channels": 2, "sample_rate": 48000, "timecode": null}))
+        .unwrap()
+    }
+    fn src(path: &str, camera: Option<usize>, start: f64, d: f64) -> Source {
+        Source { path: path.into(), info: info(path, d, camera.is_some()), camera, start, rate: 1.0, from: start, to: start + d }
+    }
+    /// Two cameras for a minute (B starts at 3 s) with speech throughout except 28-34 s.
+    fn two() -> (Scene, BTreeMap<usize, Watch>, Vec<(f64, Vec<f32>)>) {
+        let s = Scene { sources: vec![src("/a/A001.MP4", Some(0), 0.0, 60.0), src("/b/B001.MP4", Some(1), 3.0, 57.0)], cameras: vec!["a".into(), "b".into()], sections: vec![(0.0, 60.0)], extra: vec![false], missing: vec![] };
+        let w = |d: f64| Watch { bad: vec![0; (d / SLOT) as usize], face: vec![(0.4, 0.3); (d / SLOT) as usize] };
+        let snd = (0..601).map(|i| if (280..340).contains(&i) { 0.001 } else if i % 13 == 0 { 0.004 } else { 0.1 }).collect();
+        (s, [(0, w(60.0)), (1, w(57.0))].into(), vec![(0.0, snd)])
+    }
+
+    #[test]
+    fn plan_covers_the_talk_and_avoids_bad_pictures() {
+        let (s, mut w, snd) = two();
+        for k in 40..50 {
+            w.get_mut(&0).unwrap().bad[k] = 2; // A out of focus 20-25 s
+        }
+        for k in 74..80 {
+            w.get_mut(&1).unwrap().bad[k] = 1; // B black 40-43 s on the shared clock
+        }
+        for pace in ["calm", "normal", "fast"] {
+            let p = plan(&s, &w, &snd, &PlanOptions { pace: pace.into(), ..Default::default() });
+            assert_eq!(p.main, 0);
+            let mut t = 0.0;
+            for c in &p.cuts {
+                assert!((c.start - t).abs() < 1e-6 || p.removed.iter().any(|r| (r.start - t).abs() < 0.01 && (r.end - c.start).abs() < 0.01), "{pace}: hole at {t}..{}", c.start);
+                assert!(s.shot(c.camera, c.start + 0.01).is_some() && s.shot(c.camera, c.end - 0.01).is_some());
+                assert!(c.end - c.start > 1.0, "{pace}: {c:?}");
+                if c.camera == 0 {
+                    assert!(c.end <= 20.01 || c.start >= 24.99, "{pace}: shows the blurred part: {c:?}");
+                } else {
+                    assert!(c.end <= 40.01 || c.start >= 42.99, "{pace}: shows the black part: {c:?}");
+                }
+                t = c.end;
+            }
+            assert!((t - 60.0).abs() < 0.01);
+            assert!(p.cuts.iter().any(|c| c.camera == 1));
+            assert_eq!(p.removed.len(), 1, "{:?}", p.removed);
+            let r = &p.removed[0];
+            assert!(r.start > 27.9 && r.end < 34.1 && r.end - r.start > 3.0, "only the silence goes: {r:?}");
+        }
+        let n = |pace: &str| plan(&s, &w, &snd, &PlanOptions { pace: pace.into(), ..Default::default() }).cuts.len();
+        assert!(n("calm") < n("normal") && n("normal") < n("fast"));
+        // one camera only: nothing to switch to, and speech over a bad picture is kept, with a note
+        let p = plan(&s, &w, &snd, &PlanOptions { off: vec![1], silence: 0.0, ..Default::default() });
+        assert!(p.cuts.iter().all(|c| c.camera == 0) && p.removed.is_empty());
+    }
+
+    #[test]
+    fn xml_timeline_round_trip() {
+        let (s, w, snd) = two();
+        let p = plan(&s, &w, &snd, &PlanOptions::default());
+        let x = cut_xml(&s, &p.cuts, p.main);
+        let r = Scene::from_xml(&x, &mut |f| s.sources.iter().find(|q| q.path == f).map(|q| q.info.clone())).unwrap();
+        assert!(r.missing.is_empty());
+        // each shot shows the same shared moment as planned
+        let mut at = 0.0;
+        for c in &p.cuts {
+            let shot = r.sources.iter().find(|q| (q.from - at).abs() < 0.05).unwrap_or_else(|| panic!("no shot at {at}"));
+            let o = &s.sources[s.shot(c.camera, c.start + 0.05).unwrap()];
+            assert_eq!(shot.path, o.path);
+            assert!((shot.at(shot.from) - o.at(c.start)).abs() < 0.045);
+            at += c.end - c.start;
+        }
+    }
+
+    #[test]
+    fn parked_clips_are_not_taken_for_synced() {
+        // B002-B004 touch each other with no gap: only a sync program does that
+        let mut s = Scene { sources: vec![src("/a/A001.MP4", Some(0), 0.0, 100.0), src("/b/B001.MP4", Some(1), 5.0, 20.0), src("/b/B002.MP4", Some(1), 40.0, 10.0), src("/b/B003.MP4", Some(1), 50.0, 10.0), src("/b/B004.MP4", Some(1), 60.0, 10.0)], cameras: vec!["a".into(), "b".into()], sections: vec![(0.0, 100.0)], extra: vec![false], missing: vec![] };
+        assert_eq!(s.suspects(), [2, 3, 4]);
+        s.set_apart(&[2, 4]);
+        assert_eq!(s.sections.len(), 3);
+        assert_eq!(s.extra, [false, true, true]);
+        assert!(s.sections[1].0 >= 100.0 && s.shot(1, 45.0).is_none() && s.shot(1, 55.0).is_some());
+        for (x, y) in s.sections[1..].iter().zip(["/b/B002.MP4", "/b/B004.MP4"]) {
+            let i = s.shot(1, x.0 + 1.0).unwrap();
+            assert_eq!(s.sources[i].path, y);
+            assert!((s.sources[i].at(x.0)).abs() < 1e-6);
+        }
+        // and unless asked for, they stay out of the cut
+        let p = plan(&s, &Default::default(), &[], &PlanOptions::default());
+        assert!(p.cuts.iter().all(|c| c.end <= 100.0) && !p.cuts.is_empty());
+    }
+
+    #[test]
+    fn files_are_found_under_another_drive() {
+        let d = std::env::temp_dir().join(format!("jg-relink-{}", std::process::id()));
+        std::fs::create_dir_all(d.join("my wedding/main cam")).unwrap();
+        std::fs::create_dir_all(d.join("my wedding/gimbal")).unwrap();
+        for f in ["main cam/A1.MP4", "gimbal/A1.MP4", "gimbal/B2.MP4"] {
+            std::fs::write(d.join("my wedding").join(f), b"x").unwrap();
+        }
+        assert_eq!(url_path("file://localhost/F:/my%20wedding/main%20cam/A1.MP4"), "F:/my wedding/main cam/A1.MP4");
+        for folder in [d.join("my wedding"), d.clone(), d.join("my wedding/gimbal")] {
+            let mut r = Relink::new(&[folder]);
+            assert_eq!(r.find("F:/my wedding/main cam/A1.MP4").unwrap(), d.join("my wedding/main cam/A1.MP4"));
+            assert_eq!(r.find("F:\\my wedding\\gimbal\\A1.MP4").unwrap(), d.join("my wedding/gimbal/A1.MP4"));
+            assert!(r.find("F:/my wedding/gimbal/C3.MP4").is_none());
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn voice_cleanup_keeps_time() {
+        let t = Tools::locate().unwrap();
+        let d = std::env::temp_dir().join(format!("jg-delay-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        for sr in [44100, 48000] {
+            let (a, b) = (d.join("a.wav"), d.join("b.wav"));
+            let mut c = t.ffmpeg_cmd();
+            c.args(["-y", "-f", "lavfi", "-i", &format!("aevalsrc='0.4*sin(6283*t)*gt(sin(t*7+t*t),0.3)+0.002*random(0)':d=6:s={sr}")]).arg(&a);
+            assert!(c.status().unwrap().success());
+            let mut c = t.ffmpeg_cmd();
+            c.arg("-y").arg("-i").arg(&a).args(["-af", &voice_chain(&t, &a, &[(0.0, 6.0)])]).arg(&b);
+            assert!(c.status().unwrap().success());
+            let env = |p: &Path| {
+                let mut v = Vec::new();
+                ffmpeg::stream_audio(&t, p, 16000, None, None, |c| v.extend_from_slice(c)).unwrap();
+                v.chunks(16).map(|c| c.iter().map(|x| x * x).sum::<f32>().sqrt()).collect::<Vec<_>>()
+            };
+            let (x, y) = (env(&a), env(&b));
+            assert!((x.len() as i32 - y.len() as i32).abs() < 4, "{} {}", x.len(), y.len());
+            let score = |k: i32| (100..5800).map(|i| x[i as usize] * y[(i + k) as usize]).sum::<f32>();
+            let best = (-60..=60).max_by(|p, q| score(*p).total_cmp(&score(*q))).unwrap();
+            assert!(best.abs() <= 6, "voice is {best} ms late at {sr} Hz");
+        }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+}
