@@ -361,6 +361,22 @@ pub fn frame_rgb(tools: &Tools, input: &Path, t: f64, max_side: u32) -> Result<(
     Ok((w, h, out.stdout[..(w * h * 3) as usize].to_vec()))
 }
 
+/// One frame as a JPEG, through a .cube if given: the same colour path as an export.
+pub fn frame_jpeg(tools: &Tools, input: &Path, t: f64, width: u32, cube: Option<&Path>) -> Result<Vec<u8>, Error> {
+    let lut = cube.map(|c| format!(",format=yuv420p,lut3d=file='{}':interp=tetrahedral", filter_path(&c.to_string_lossy()))).unwrap_or_default();
+    let out = tools
+        .ffmpeg_cmd()
+        .args(["-ss", &format!("{:.3}", t.max(0.0))])
+        .arg("-i")
+        .arg(input)
+        .args(["-frames:v", "1", "-vf", &format!("scale={width}:-2{lut},format=yuvj420p"), "-c:v", "mjpeg", "-q:v", "3", "-f", "image2pipe", "-"])
+        .output()?;
+    if out.stdout.is_empty() {
+        return Err(Error::Other(format!("couldn't read a frame from {}", ffmpeg::file_name(input))));
+    }
+    Ok(out.stdout)
+}
+
 /// ffmpeg 7.1+ reads option values from files with `-/option`; older ones use `-filter_complex_script`.
 pub fn script_flag_new(tools: &Tools) -> bool {
     let out = std::process::Command::new(&tools.ffmpeg).arg("-version").output();

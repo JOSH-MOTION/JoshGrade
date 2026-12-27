@@ -9,6 +9,8 @@ import { CaptionView, Template, TemplateTile } from "./CaptionTemplates";
 import { KBlock, KineticView } from "./Kinetic";
 import { TrailerTab } from "./TrailerTab";
 import { PreviewNote, usePreviewSource } from "./preview";
+import { PlaceLayer, point } from "./Place";
+import { AutoCutTab, Scene } from "./AutoCutTab";
 
 // ---------------------------------------------------------------- types
 type MediaInfo = {
@@ -80,7 +82,8 @@ function Spinner() {
 
 // ---------------------------------------------------------------- app
 export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNode; active: boolean }) {
-  const [tab, setTab] = useState<"sync" | "captions" | "edit" | "trailer">("sync");
+  const [tab, setTab] = useState<"sync" | "cut" | "captions" | "edit" | "trailer">("sync");
+  const [cutScene, setCutScene] = useState<{ scene: Scene; name: string; dir: string } | null>(null);
   const [trailerItems, setTrailerItems] = useState<EditItem[]>([]);
   const [editItems, setEditItems] = useState<EditItem[]>([]);
   const [toast, setToast] = useState<{ text: string; reveal?: string } | null>(null);
@@ -126,6 +129,17 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
 
   // ---------- adding media
   const addPaths = useCallback(async (paths: string[]) => {
+    if (tabRef.current === "cut") {
+      const x = paths.find((p) => /\.(xml|fcpxml)$/i.test(p));
+      if (x) window.dispatchEvent(new CustomEvent("jg-open-xml", { detail: x }));
+      else setToast({ text: "Drop the synced timeline (XML) here. To sync clips first, use the Sync tab." });
+      return;
+    }
+    const graphic = paths.find((p) => /\.mogrt$/i.test(p));
+    if (graphic) {
+      setToast({ text: "A MOGRT only opens in Premiere or After Effects. Export it there as a MOV with a see-through background, then add that MOV." });
+      return;
+    }
     const { items, skipped } = await invoke<{ items: Item[]; skipped: string[] }>("media_collect", { paths });
     if (!items.length) {
       setToast({ text: `${skipped.length ? `“${baseName(skipped[0])}”` : "That"} isn't a video or audio file JoshGrade can open.` });
@@ -431,6 +445,7 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
         {modeSwitch}
         <div className="tabs" role="tablist" aria-label="Video tools">
           <button role="tab" aria-selected={tab === "sync"} className={tab === "sync" ? "on" : ""} onClick={() => setTab("sync")}>Sync</button>
+          <button role="tab" aria-selected={tab === "cut"} className={tab === "cut" ? "on" : ""} onClick={() => setTab("cut")}>Auto cut</button>
           <button role="tab" aria-selected={tab === "captions"} className={tab === "captions" ? "on" : ""} onClick={() => setTab("captions")}>Auto captions</button>
           <button role="tab" aria-selected={tab === "edit"} className={tab === "edit" ? "on" : ""} onClick={() => setTab("edit")}>Edit</button>
           <button role="tab" aria-selected={tab === "trailer"} className={tab === "trailer" ? "on" : ""} onClick={() => setTab("trailer")}>Trailer</button>
@@ -441,13 +456,28 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
               <button onClick={() => pick("video")}>Add camera clips</button>
               <button onClick={() => pick("audio")}>Add recorder audio</button>
             </>
-          ) : (
+          ) : tab === "cut" ? null : (
             <button onClick={() => pick(tab === "edit" || tab === "trailer" ? "video" : "any")}>Add videos</button>
           )}
         </div>
       </header>
 
-      {tab === "trailer" ? (
+      {tab === "cut" ? (
+        <AutoCutTab
+          open={cutScene}
+          setOpen={setCutScene}
+          synced={placedCount ? async () => {
+            try {
+              setCutScene({ scene: await invoke<Scene>("cut_open_sync", { report }), name: "Synced clips", dir: dirName(synced[0]?.clip ?? report!.references[0].path) });
+            } catch (e) {
+              setToast({ text: String(e) });
+            }
+          } : null}
+          toSync={() => setTab("sync")}
+          toast={(text, reveal) => setToast({ text, reveal })}
+          visible={active}
+        />
+      ) : tab === "trailer" ? (
         <TrailerTab
           items={trailerItems}
           setItems={setTrailerItems}
@@ -571,6 +601,19 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
                   </ul>
                 </div>
 
+                <div className="group">
+                  <h2>Auto cut</h2>
+                  <button className="wide" disabled={!placedCount} onClick={async () => {
+                    try {
+                      setCutScene({ scene: await invoke<Scene>("cut_open_sync", { report }), name: "Synced clips", dir: dirName(synced[0]?.clip ?? report.references[0].path) });
+                      setTab("cut");
+                    } catch (e) {
+                      setToast({ text: String(e) });
+                    }
+                  }}>Auto cut these clips…</button>
+                  <p className="save-hint">Switches between your cameras, takes out bad pictures and long silences, and gives you a finished video or a cut timeline.</p>
+                </div>
+
                 <div className="group export">
                   <h2>Export</h2>
                   {hasRecorder && (
@@ -669,7 +712,9 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
                   )}
                   {activeCue >= 0 && itemCues && tpl && (
                     <div className="cap-frame" style={{ top: videoBox.top, left: videoBox.left, width: videoBox.w, height: videoBox.h }}>
-                      {tpl.mode === "kinetic" ? <KineticView blocks={kblocks} t={now} w={vw} h={vh} /> : <CaptionView tpl={tpl} cue={itemCues[activeCue]} t={now} frameW={videoBox.w} frameH={videoBox.h} scale={scale} position={position} cueKey={activeCue} />}
+                      <PlaceLayer drawn={tpl.mode === "kinetic" ? kblocks : position} onPlace={setPosition} onTap={() => { const v = videoRef.current; if (v) v.paused ? v.play().catch(() => {}) : v.pause(); }}>
+                        {tpl.mode === "kinetic" ? <KineticView blocks={kblocks} t={now} w={vw} h={vh} /> : <CaptionView tpl={tpl} cue={itemCues[activeCue]} t={now} frameW={videoBox.w} frameH={videoBox.h} scale={scale} position={position} cueKey={activeCue} />}
+                      </PlaceLayer>
                     </div>
                   )}
                 </div>
@@ -685,7 +730,7 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
                     <div className="cue-list" ref={cueListRef}>
                       {itemCues.map((c, i) => (
                         <div key={i} data-cue={i} className={`cue ${i === activeCue ? "on" : ""}`}>
-                          <button className="cue-time" onClick={() => { if (videoRef.current) { videoRef.current.currentTime = c.start + 0.01; videoRef.current.play(); } }} title="Play from here">
+                          <button className="cue-time" onClick={() => { if (videoRef.current) { videoRef.current.currentTime = c.start + 0.01; videoRef.current.play().catch(() => {}); } }} title="Play from here">
                             {fmtTime(c.start, false)}
                           </button>
                           <textarea value={c.text} rows={c.text.split("\n").length} onChange={(e) => editCue(i, e.target.value)} aria-label={`Caption at ${fmtTime(c.start)}`} />
@@ -776,9 +821,11 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
                     <option value="lower">Lower third (clear of TikTok / Reels buttons)</option>
                     <option value="middle">Middle</option>
                     <option value="top">Top</option>
+                    {point(position) && <option value={position}>Where you put them</option>}
                   </select>
                 </label>
               </div>
+              <p className="save-hint">Or drag the words on the video to where you want them.</p>
               <div className="field-row">
                 <label className="field">
                   <span>Lines</span>
@@ -821,7 +868,7 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
         </>
       )}
 
-      {dragOver && <div className="drop-veil">{tab === "sync" ? "Drop clips and audio" : tab === "trailer" ? "Drop the sermon video" : tab === "edit" ? "Drop videos to edit" : "Drop videos to caption"}</div>}
+      {dragOver && <div className="drop-veil">{tab === "sync" ? "Drop clips and audio" : tab === "cut" ? "Drop the synced timeline (XML)" : tab === "trailer" ? "Drop the sermon video" : tab === "edit" ? "Drop videos to edit" : "Drop videos to caption"}</div>}
       {toast && (
         <div className="toast" role="status">
           <span>{toast.text}</span>

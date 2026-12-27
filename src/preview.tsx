@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { CSSProperties, ReactNode, useEffect, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
@@ -59,4 +59,23 @@ export function PreviewNote({ p }: { p: ReturnType<typeof usePreviewSource> }) {
   if (p.failed) return <div className="pv-line warn-text" role="status">Couldn't make a light copy, so this is the original file: {p.failed}</div>;
   if (p.light) return <div className="pv-line">Playing a light copy. Your export uses the original file.</div>;
   return null;
+}
+
+/** The biggest frame of this shape that fits the space, so nothing is cropped or stretched. */
+export function FitFrame({ ratio, className, style, children }: { ratio: number; className: string; style?: CSSProperties; children: ReactNode }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [room, setRoom] = useState({ w: 0, h: 0 });
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => setRoom({ w: el.clientWidth, h: el.clientHeight }));
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+  const w = Math.floor(Math.min(room.w, room.h * ratio));
+  return (
+    <div className="fit" ref={ref}>
+      <div className={className} style={{ ...style, width: w, height: Math.round(w / ratio) }}>{children}</div>
+    </div>
+  );
 }

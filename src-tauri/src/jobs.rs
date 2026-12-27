@@ -251,12 +251,19 @@ fn video_photo(t: &Tools, clips: &[EditClip]) -> Result<grade_core::Photo, Strin
     Ok(grade_core::Photo { width, height, data, from_raw: false })
 }
 
+pub fn video_grade(t: &Tools, clips: &[EditClip], settings: &Settings) -> Result<grade_core::Grade, String> {
+    Ok(grade_core::grade_for(&video_photo(t, clips)?, settings).map_err(|e| e.to_string())?.1)
+}
+
 pub fn video_lut(t: &Tools, clips: &[EditClip], settings: &Settings) -> Result<PathBuf, String> {
-    let photo = video_photo(t, clips)?;
-    let (_, grade) = grade_core::grade_for(&photo, settings).map_err(|e| e.to_string())?;
+    let grade = video_grade(t, clips, settings)?;
+    write_cube(&lut::cube_string(&grade, 33, "JoshGrade video"))
+}
+
+pub fn write_cube(text: &str) -> Result<PathBuf, String> {
     static N: AtomicU64 = AtomicU64::new(0);
     let p = std::env::temp_dir().join(format!("joshgrade-video-{}-{}.cube", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-    std::fs::write(&p, lut::cube_string(&grade, 33, "JoshGrade video")).map_err(|e| e.to_string())?;
+    std::fs::write(&p, text).map_err(|e| e.to_string())?;
     Ok(p)
 }
 

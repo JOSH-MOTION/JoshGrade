@@ -1,5 +1,6 @@
 import { CSSProperties, useEffect, useState } from "react";
 import { KSAMPLE, KineticView } from "./Kinetic";
+import { point } from "./Place";
 
 export type Mode = "static" | "highlight" | "highlight_scale" | "highlight_cycle" | "karaoke" | "build" | "single" | "kinetic";
 export type Anim = "none" | "fade" | "slow_fade" | "pop" | "bounce" | "slide_up" | "neon" | "glitch";
@@ -142,8 +143,10 @@ export function CaptionView({ tpl, cue, t, frameW, frameH, scale, position, cueK
     );
   });
 
+  const at = point(pos);
   const posStyle: CSSProperties =
-    pos === "top" ? { top: frameH * 0.06 }
+    at ? { top: at[1] * frameH, transform: `translate(${(at[0] - 0.5) * frameW}px, -50%)` }
+      : pos === "top" ? { top: frameH * 0.06 }
       : pos === "middle" ? { top: "50%", transform: "translateY(-50%)" }
         : pos === "lower" ? { bottom: frameH * 0.25 }
           : { bottom: frameH * 0.06 };

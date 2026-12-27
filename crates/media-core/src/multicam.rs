@@ -56,7 +56,7 @@ pub struct Scene {
     pub sources: Vec<Source>,
     /// Camera names.
     pub cameras: Vec<String>,
-    /// Stretches where at least one camera was rolling, with no long gap inside.
+    /// Stretches filmed together (see `parts`).
     pub sections: Vec<(f64, f64)>,
     /// Same order as `sections`: true = a clip that isn't synced with the other camera (extra
     /// footage; PluralEyes parks these one after another), kept apart from the synced ones.
@@ -79,6 +79,24 @@ fn camera_key(path: &str, info: &MediaInfo) -> String {
     }
     let dir = p.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
     format!("{dir}|{prefix}|{}x{}", info.width, info.height)
+}
+
+/// Stretches filmed together: clips that overlap, or one recording the camera split into files.
+/// Sync programs put unrelated takes right next to each other, so touching isn't enough.
+fn parts<'a>(sources: impl Iterator<Item = &'a Source>) -> Vec<(f64, f64)> {
+    let mut v: Vec<(f64, f64, bool)> = Vec::new();
+    for s in sources.filter(|s| s.camera.is_some()) {
+        let split = s.info.duration > 1700.0;
+        match v.last_mut() {
+            Some(l) if s.from < l.1 - 0.045 || l.2 && s.from <= l.1 + 1.0 => {
+                if s.to > l.1 {
+                    (l.1, l.2) = (s.to, split);
+                }
+            }
+            _ => v.push((s.from, s.to, split)),
+        }
+    }
+    v.into_iter().filter(|s| s.1 - s.0 >= 1.0).map(|s| (s.0, s.1)).collect()
 }
 
 impl Scene {
@@ -106,14 +124,7 @@ impl Scene {
         }
         self.cameras = names;
         self.sources.sort_by(|a, b| a.from.total_cmp(&b.from));
-        let mut sec: Vec<(f64, f64)> = Vec::new();
-        for s in self.sources.iter().filter(|s| s.camera.is_some()) {
-            match sec.last_mut() {
-                Some(l) if s.from <= l.1 + 1.0 => l.1 = l.1.max(s.to),
-                _ => sec.push((s.from, s.to)),
-            }
-        }
-        self.sections = sec.into_iter().filter(|s| s.1 - s.0 >= 1.0).collect();
+        self.sections = parts(self.sources.iter());
         self.extra = vec![false; self.sections.len()];
         self
     }
@@ -155,14 +166,7 @@ impl Scene {
         }
         self.sources.sort_by(|a, b| a.from.total_cmp(&b.from));
         let first = own.first().map(|o| o.0).unwrap_or(f64::MAX);
-        let mut sec: Vec<(f64, f64)> = Vec::new();
-        for s in self.sources.iter().filter(|s| s.camera.is_some() && s.from < first) {
-            match sec.last_mut() {
-                Some(l) if s.from <= l.1 + 1.0 => l.1 = l.1.max(s.to),
-                _ => sec.push((s.from, s.to)),
-            }
-        }
-        sec.retain(|s| s.1 - s.0 >= 1.0);
+        let mut sec = parts(self.sources.iter().filter(|s| s.from < first));
         self.extra = vec![false; sec.len()];
         self.extra.resize(sec.len() + own.len(), true);
         sec.extend(own);
@@ -829,7 +833,8 @@ pub fn plan(scene: &Scene, watched: &BTreeMap<usize, Watch>, sound: &[(f64, Vec<
             }
             v
         };
-        if o.silence > 0.0 {
+        // only where people are mostly talking: a quiet shot of the rings is not dead air
+        if o.silence > 0.0 && talk.iter().filter(|t| **t).count() * 2 > n {
             for (i, j) in runs(&|k| !talk[k]) {
                 if (j - i) as f64 * SLOT >= o.silence {
                     // leave a breath on each side of the words
@@ -1057,6 +1062,32 @@ pub fn bad_parts(w: &Watch, loud: &[f32], duration: f64) -> Vec<Removed> {
         }
     }
     out
+}
+
+/// Up to `n` moments (file times: main camera's file, this file) when a camera and the main one
+/// both see a face well, to compare their colour. The main camera's file is the first value.
+pub fn shared_faces(scene: &Scene, watched: &BTreeMap<usize, Watch>, main: usize, file: usize, n: usize) -> Option<(usize, Vec<(f64, f64)>)> {
+    let s = &scene.sources[file];
+    let overlap = |m: &Source| m.to.min(s.to) - m.from.max(s.from);
+    let (i, m) = scene.sources.iter().enumerate().filter(|(_, m)| m.camera == Some(main) && overlap(m) > 0.5).max_by(|a, b| overlap(a.1).total_cmp(&overlap(b.1)))?;
+    let good = |i: usize, t: f64| {
+        let w = watched.get(&i)?;
+        let k = (scene.sources[i].at(t) / SLOT) as usize;
+        (*w.bad.get(k)? == 0 && w.face.get(k)?.1 > 0.08).then_some(())
+    };
+    let (mut t, end) = (m.from.max(s.from) + 0.25, m.to.min(s.to) - 0.1);
+    let mut all = Vec::new();
+    while t < end {
+        if good(i, t).is_some() && good(file, t).is_some() {
+            all.push((m.at(t), s.at(t)));
+        }
+        t += SLOT;
+    }
+    if all.is_empty() {
+        return None;
+    }
+    let k = all.len().min(n);
+    Some((i, (0..k).map(|j| all[(2 * j + 1) * all.len() / (2 * k)]).collect()))
 }
 
 // ------------------------------------------------------------------ rendering

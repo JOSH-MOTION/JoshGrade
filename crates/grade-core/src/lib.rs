@@ -6,6 +6,7 @@
 //! ```
 
 pub mod adjust;
+pub mod camera_match;
 pub mod analyze;
 pub mod camera;
 pub mod color;

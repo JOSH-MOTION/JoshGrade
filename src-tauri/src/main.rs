@@ -13,6 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::{Emitter, State};
 
+mod autocut;
 mod jobs;
 mod trailer;
 mod video;
@@ -834,6 +835,7 @@ fn main() {
         .manage(Arc::new(video::VideoState::default()))
         .manage(Arc::new(jobs::Jobs::default()))
         .manage(Arc::new(trailer::TrailerState::default()))
+        .manage(Arc::new(autocut::CutState::default()))
         .invoke_handler(tauri::generate_handler![
             match_reference,
             list_looks,
@@ -887,6 +889,17 @@ fn main() {
             trailer::trailer_draft,
             trailer::trailer_draft_cancel,
             trailer::job_trailer,
+            autocut::cut_open_xml,
+            autocut::cut_open_sync,
+            autocut::cut_cancel,
+            autocut::cut_plan,
+            autocut::cut_describe,
+            autocut::cut_draft,
+            autocut::cut_graded_frame,
+            autocut::cut_save_xml,
+            autocut::job_autocut,
+            autocut::lower_layout,
+            autocut::edit_find_bad,
             video::caption_into_video
         ])
         .run(tauri::generate_context!())

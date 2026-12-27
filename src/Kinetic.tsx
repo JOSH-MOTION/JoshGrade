@@ -1,5 +1,5 @@
 /** One line of big text, placed by the app's title engine (the same numbers the export burns in). */
-export type KRow = { text: string; font: string; italic: boolean; px: number; spacing: number; y: number; cap: number; color: string; hollow: boolean; at: number; enter: "rise" | "slam" };
+export type KRow = { text: string; font: string; italic: boolean; px: number; spacing: number; x?: number; y: number; cap: number; color: string; hollow: boolean; at: number; enter: "rise" | "slam" };
 export type KBlock = { start: number; end: number; rows: KRow[] };
 
 export function KineticView({ blocks, t, w, h }: { blocks: KBlock[]; t: number; w: number; h: number }) {
@@ -13,7 +13,7 @@ export function KineticView({ blocks, t, w, h }: { blocks: KBlock[]; t: number; 
           <text
             key={`${i}-${k}`}
             className={`k-${r.enter}`}
-            x={w / 2 + r.spacing / 2}
+            x={(r.x ?? w / 2) + r.spacing / 2}
             y={r.y + r.cap / 2}
             textAnchor="middle"
             fontFamily={`"${r.font}"`}

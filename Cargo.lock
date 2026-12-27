@@ -1850,7 +1850,7 @@ dependencies = [
 
 [[package]]
 name = "grade-cli"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "grade-core",
  "image",
@@ -1861,7 +1861,7 @@ dependencies = [
 
 [[package]]
 name = "grade-core"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "ab_glyph",
  "image",
@@ -2519,7 +2519,7 @@ dependencies = [
 
 [[package]]
 name = "joshgrade"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
  "grade-core",
@@ -2977,7 +2977,7 @@ checksum = "7ebb8d8732c6a6df3d8f032a82911cfc747e00efb95cc46e8d0acd5b5b88570c"
 
 [[package]]
 name = "media-core"
-version = "0.1.0"
+version = "0.4.0"
 dependencies = [
  "grade-core",
  "rayon",

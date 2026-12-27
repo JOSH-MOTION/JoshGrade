@@ -1,15 +1,17 @@
-import { CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { Template, TemplateTile } from "./CaptionTemplates";
 import type { EditItem } from "./EditTab";
 import { KBlock, KineticView } from "./Kinetic";
-import { PreviewNote, usePreviewSource } from "./preview";
+import { FitFrame, PreviewNote, usePreviewSource } from "./preview";
+import { PlaceLayer, point } from "./Place";
+import { Lower, LowerList, LowerView, plainLower } from "./Lowers";
 
 type Word = { text: string; start: number; end: number; prob: number };
 type Transcript = { language: string; duration: number; words: Word[] };
-type Line = { id: number; path: string; start: number; end: number; text: string; words: Word[]; why?: string[]; focus?: number | null };
+type Line = { id: number; path: string; start: number; end: number; text: string; words: Word[]; why?: string[]; focus?: number | null; position?: string | null };
 type Pick = { start: number; end: number; text: string; words: Word[]; score: number; why: string[] };
 type Look = { id: string; name: string; description: string };
 type Overlay = { path: string; start: number; blend: "alpha" | "screen" };
@@ -33,11 +35,11 @@ const KEY = "joshgrade-trailer";
 type Saved = { lines: Line[]; opts: Opts };
 type Opts = {
   style: string; scale: number; position: string; tall: boolean; title: string; subtitle: string; voice: boolean; music: string | null; level: number;
-  darken: number; bars: boolean; grade: boolean; look: string; strength: number; auto: boolean; overlays: Overlay[]; wide: boolean; alsoTall: boolean; seconds: number;
+  darken: number; bars: boolean; grade: boolean; look: string; strength: number; auto: boolean; overlays: Overlay[]; wide: boolean; alsoTall: boolean; seconds: number; lowers: Lower[];
 };
 const FRESH: Opts = {
   style: "sermon-impact", scale: 1, position: "lower", tall: false, title: "", subtitle: "", voice: true, music: null, level: 0.5,
-  darken: 0.3, bars: false, grade: false, look: "natural", strength: 1, auto: true, overlays: [], wide: true, alsoTall: true, seconds: 45,
+  darken: 0.3, bars: false, grade: false, look: "natural", strength: 1, auto: true, overlays: [], wide: true, alsoTall: true, seconds: 45, lowers: [],
 };
 function load(): Saved {
   try {
@@ -76,6 +78,7 @@ export function TrailerTab({ items, setItems, templates, models, transcribe, tra
   const [busy, setBusy] = useState<string | null>(null);
   const [looks, setLooks] = useState<Look[]>([]);
   const [blocks, setBlocks] = useState<{ tall: boolean; of: Record<number, KBlock[]> }>({ tall: false, of: {} });
+  const [onlyThis, setOnlyThis] = useState(false); // moving the words moves one line, not all
   const [draft, setDraft] = useState<{ p: number; url: string | null } | null>(null);
   const vref = useRef<HTMLVideoElement>(null);
   const nextId = useRef(Math.max(0, ...first.current.lines.map((l) => l.id)) + 1);
@@ -114,13 +117,13 @@ export function TrailerTab({ items, setItems, templates, models, transcribe, tra
   const [W, H] = o.tall ? [1080, 1920] : [1920, 1080];
 
   // where the words go, from the engine that burns them in
-  const layKey = JSON.stringify([lines.map((l) => [l.id, l.start, l.end, l.text]), o.style, o.scale, o.position, o.tall]);
+  const layKey = JSON.stringify([lines.map((l) => [l.id, l.start, l.end, l.text, l.position]), o.style, o.scale, o.position, o.tall]);
   useEffect(() => {
     const t = setTimeout(async () => {
       const out: Record<number, KBlock[]> = {};
       for (const l of lines) {
         if (!l.text.trim()) continue;
-        out[l.id] = (await invoke<KBlock[]>("kinetic_layout", { cues: [{ start: l.start, end: l.end + TAIL - 0.08, text: l.text, words: l.words }], design: o.style, width: W, height: H, scale: o.scale, position: o.position }).catch(() => [])) ?? [];
+        out[l.id] = (await invoke<KBlock[]>("kinetic_layout", { cues: [{ start: l.start, end: l.end + TAIL - 0.08, text: l.text, words: l.words }], design: o.style, width: W, height: H, scale: o.scale, position: l.position ?? o.position }).catch(() => [])) ?? [];
       }
       setBlocks({ tall: W < H, of: out });
     }, 120);
@@ -238,7 +241,16 @@ export function TrailerTab({ items, setItems, templates, models, transcribe, tra
   };
 
   const total = lines.reduce((a, l) => a + l.end - l.start + LEAD + TAIL, 0) + (o.title.trim() ? 3.5 : 0);
+  // where each line starts in the finished trailer
+  const starts = lines.map((_, i) => lines.slice(0, i).reduce((a, l) => a + l.end - l.start + LEAD + TAIL, 0));
+  const at = line ? starts[lines.indexOf(line)] + Math.max(0, now - line.start + LEAD) : 0;
+  const place = (p: string) => {
+    if (onlyThis && line) return edit(line.id, () => ({ position: p }));
+    set("position", p);
+    setLines((ls) => ls.map((l) => (l.id === line?.id ? { ...l, position: null } : l)));
+  };
   const spec = (tall: boolean) => ({
+    lowers: o.lowers.filter((l) => l.name.trim()).map((l) => plainLower(l, l.at)),
     lines: lines.map(plain), style: o.style, scale: o.scale, position: o.position, tall, title: o.title, subtitle: o.subtitle,
     voice: o.voice, music: o.music, music_level: o.level, overlays: o.overlays, darken: o.darken, bars: o.bars, draft: false,
   });
@@ -273,7 +285,6 @@ export function TrailerTab({ items, setItems, templates, models, transcribe, tra
   const designs = useMemo(() => templates.filter((t) => t.mode === "kinetic"), [templates]);
   const engine = models.some((m) => m.downloaded);
   const shown = line && blocks.tall === o.tall ? blocks.of[line.id] ?? [] : [];
-  const boxStyle: CSSProperties = { aspectRatio: `${W} / ${H}` };
 
   return (
     <>
@@ -310,7 +321,7 @@ export function TrailerTab({ items, setItems, templates, models, transcribe, tra
         ) : (
           <>
             <div className="tr-player">
-              <div className={`tr-frame ${o.tall ? "tall" : ""}`} style={boxStyle}>
+              <FitFrame className={`tr-frame ${o.tall ? "tall" : ""}`} ratio={W / H}>
                 {draft?.url ? (
                   <video key={draft.url} src={draft.url} controls autoPlay />
                 ) : (
@@ -325,7 +336,12 @@ export function TrailerTab({ items, setItems, templates, models, transcribe, tra
                       onLoadedMetadata={() => { loaded.current = source.url; if (line) goto(line); }}
                       onError={() => !source.making && !source.light && toast("This player can't show the file directly. A light copy will be used if one can be made.")}
                     />
-                    {line && <KineticView blocks={shown} t={now} w={W} h={H} />}
+                    {line && o.lowers.map((l) => <LowerView key={l.id} l={l} t={at - l.at} w={W} h={H} />)}
+                    {line && (
+                      <PlaceLayer drawn={blocks} onPlace={place} onTap={() => (vref.current?.paused ? vref.current.play().catch(() => {}) : vref.current?.pause())}>
+                        <KineticView blocks={shown} t={now} w={W} h={H} />
+                      </PlaceLayer>
+                    )}
                     {line && o.bars && !o.tall && <><span className="tr-bar top" /><span className="tr-bar bottom" /></>}
                   </>
                 )}
@@ -336,7 +352,7 @@ export function TrailerTab({ items, setItems, templates, models, transcribe, tra
                     <button onClick={() => invoke("trailer_draft_cancel")}>Stop</button>
                   </div>
                 )}
-              </div>
+              </FitFrame>
               {!draft && <PreviewNote p={source} />}
               <div className="etl-tools">
                 <button className="primary" disabled={!lines.length} onClick={() => play(lines[0].id, true)}>Play trailer</button>
@@ -444,8 +460,12 @@ export function TrailerTab({ items, setItems, templates, models, transcribe, tra
               <option value="middle">Middle</option>
               <option value="top">Top</option>
               <option value="bottom">Bottom</option>
+              {point(o.position) && <option value={o.position}>Where you put them</option>}
             </select>
           </label>
+          <p className="save-hint">Or play a line and drag the words on the picture.</p>
+          <label className="check"><input type="checkbox" checked={onlyThis} onChange={(e) => setOnlyThis(e.target.checked)} /> Dragging moves only that line</label>
+          {lines.some((l) => l.position) && <button className="link" onClick={() => setLines((ls) => ls.map((l) => ({ ...l, position: null })))}>Put every line back in the same place</button>}
           <label className="field">
             <span>Darken behind the words: {Math.round(o.darken * 100)}%</span>
             <input type="range" min={0} max={0.7} step={0.05} value={o.darken} onChange={(e) => set("darken", +e.target.value)} />
@@ -493,6 +513,21 @@ export function TrailerTab({ items, setItems, templates, models, transcribe, tra
         </div>
 
         <div className="group">
+          <h2>Names (lower thirds)</h2>
+          <LowerList
+            list={o.lowers}
+            set={(l) => set("lowers", l)}
+            now={() => +at.toFixed(1)}
+            clock={fmt}
+            show={lines.length ? (l) => {
+              const i = Math.max(0, starts.filter((s) => s <= l.at + 0.01).length - 1);
+              play(lines[i].id, false);
+            } : undefined}
+          />
+          <p className="save-hint">Times are in the finished trailer. Play the line where the name should come in, then press Add or Move to playhead.</p>
+        </div>
+
+        <div className="group">
           <h2>Graphics</h2>
           {o.overlays.map((v, i) => (
             <div key={i} className="tr-overlay">
@@ -513,7 +548,7 @@ export function TrailerTab({ items, setItems, templates, models, transcribe, tra
             // stock effects on black are usually MP4 (which can't be see-through)
             if (f) set("overlays", [...o.overlays, { path: f, start: 0, blend: /\.(mp4|mkv|jpe?g)$/i.test(f) ? "screen" : "alpha" }]);
           }}>Add a graphic…</button>
-          <p className="save-hint">MOV, WebM or PNG from your graphics pack. They show in "Preview with sound and colour" and in the export.</p>
+          <p className="save-hint">MOV, WebM or PNG. A MOGRT opens only in Premiere or After Effects: export it there as a MOV with a see-through background, then add it here. Graphics show in "Preview with sound and colour" and in the export.</p>
           <label className="field"><span>Closing card</span><input type="text" value={o.title} placeholder="Series or church name" onChange={(e) => set("title", e.target.value)} /></label>
           <label className="field"><span>Small line under it</span><input type="text" value={o.subtitle} placeholder="Sunday 9am, live on YouTube" onChange={(e) => set("subtitle", e.target.value)} /></label>
         </div>
@@ -530,4 +565,4 @@ export function TrailerTab({ items, setItems, templates, models, transcribe, tra
   );
 }
 
-const plain = (l: Line) => ({ path: l.path, start: l.start, end: l.end, text: l.text, words: l.words, focus: l.focus ?? null });
+const plain = (l: Line) => ({ path: l.path, start: l.start, end: l.end, text: l.text, words: l.words, focus: l.focus ?? null, position: l.position ?? null });

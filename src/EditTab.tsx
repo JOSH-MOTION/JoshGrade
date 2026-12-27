@@ -174,6 +174,21 @@ export function EditTab({ items, setItems, toast }: { items: EditItem[]; setItem
     toast(removed ? `Took out ${removed} pause${removed > 1 ? "s" : ""}, ${saved.toFixed(1)} s shorter. Press play to hear it.` : "No pauses found. Try a higher sensitivity.");
   };
 
+  const [bad, setBad] = useState<{ path: string; parts: (Seg & { why: string })[] } | null>(null);
+  const findBad = async () => {
+    if (!clip) return;
+    setFinding(true);
+    try {
+      const parts = (await invoke<(Seg & { why: string })[]>("edit_find_bad", { path: clip.path })) ?? [];
+      setBad({ path: clip.path, parts });
+      if (parts.length) setKeep((k) => parts.reduce((a, p) => cutOut(a, p.start, p.end), k));
+      toast(parts.length ? `Took out ${parts.length} bad part${parts.length > 1 ? "s" : ""}, ${parts.reduce((a, p) => a + p.end - p.start, 0).toFixed(1)} s. Reset clip brings everything back.` : "No bad scenes found in this clip.");
+    } catch (e) {
+      if (!/cancel/i.test(String(e))) toast(`Couldn't check ${baseName(clip.path)}: ${e}`);
+    }
+    setFinding(false);
+  };
+
   const exportVideo = async () => {
     if (!clips.length) return;
     const dest = await save({
@@ -314,6 +329,23 @@ export function EditTab({ items, setItems, toast }: { items: EditItem[]; setItem
       </main>
 
       <section className="panel" aria-label="Edit settings">
+        <div className="group">
+          <h2>Remove bad scenes</h2>
+          <p className="save-hint">Watches the clip and takes out a black or covered lens, lost focus, camera bumps and empty shots. Parts where someone is speaking are kept.</p>
+          <button className="wide" disabled={!clip || finding} onClick={findBad}>{finding ? "Checking…" : "Remove bad scenes from this clip"}</button>
+          {clip && bad?.path === clip.path && bad.parts.length > 0 && (
+            <ul className="bad-list">
+              {bad.parts.map((p, i) => (
+                <li key={i}>
+                  <button className="link" onClick={() => videoRef.current && (videoRef.current.currentTime = p.start)}>{fmt(p.start)}</button>
+                  <span>{p.why}</span>
+                  <button className="link" onClick={() => { setKeep((k) => [...k, { start: p.start, end: p.end }].sort((a, b) => a.start - b.start).reduce<Seg[]>((a, s) => { const l = a[a.length - 1]; if (l && s.start <= l.end + 0.02) l.end = Math.max(l.end, s.end); else a.push({ ...s }); return a; }, [])); setBad({ ...bad, parts: bad.parts.filter((_, j) => j !== i) }); }}>Put back</button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </div>
+
         <div className="group">
           <h2>Remove pauses</h2>
           <p className="save-hint">Finds the quiet gaps between words and takes them out, keeping a little breath so speech doesn't sound chopped.</p>
