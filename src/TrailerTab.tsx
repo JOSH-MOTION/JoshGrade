@@ -5,7 +5,7 @@ import { open } from "@tauri-apps/plugin-dialog";
 import { Template, TemplateTile } from "./CaptionTemplates";
 import type { EditItem } from "./EditTab";
 import { KBlock, KineticView } from "./Kinetic";
-import { FitFrame, PreviewNote, usePreviewSource } from "./preview";
+import { FitFrame, PreviewNote, usePlayer, usePreviewSource } from "./preview";
 import { PlaceLayer, point } from "./Place";
 import { Lower, LowerList, LowerView, plainLower } from "./Lowers";
 
@@ -113,7 +113,8 @@ export function TrailerTab({ items, setItems, templates, models, transcribe, tra
 
   const line = lines.find((l) => l.id === cur);
   const path = line?.path ?? items[sel]?.path;
-  const source = usePreviewSource(path);
+  const source = usePreviewSource(path, visible);
+  usePlayer(vref, path, source.url, visible, !!draft?.url);
   const [W, H] = o.tall ? [1080, 1920] : [1920, 1080];
 
   // where the words go, from the engine that burns them in
@@ -153,7 +154,10 @@ export function TrailerTab({ items, setItems, templates, models, transcribe, tra
   useEffect(() => {
     const v = vref.current;
     if (!visible) {
-      v?.pause();
+      setCur(null);
+      setAll(false);
+      setDraft(null);
+      loaded.current = "";
       return;
     }
     if (line && v && loaded.current === source.url) goto(line);
@@ -161,10 +165,15 @@ export function TrailerTab({ items, setItems, templates, models, transcribe, tra
   }, [cur, visible]);
   useEffect(() => {
     let raf = 0;
-    const tick = () => {
+    let drawn = 0;
+    const tick = (at: number) => {
       const v = vref.current;
       if (v) {
-        setNow(v.currentTime);
+        // the words need a smooth clock; the full video only a rough one
+        if (at - drawn > (line ? 30 : 240)) {
+          drawn = at;
+          setNow(v.currentTime);
+        }
         if (line && !v.paused && !v.seeking && v.currentTime >= line.end + TAIL) {
           const i = lines.findIndex((l) => l.id === line.id);
           const n = all ? lines[i + 1] : undefined;
@@ -328,8 +337,7 @@ export function TrailerTab({ items, setItems, templates, models, transcribe, tra
                   <>
                     <video
                       ref={vref}
-                      key={source.url}
-                      src={source.url}
+                      preload="auto"
                       controls={!line}
                       onClick={() => line && (vref.current?.paused ? vref.current.play() : vref.current?.pause())}
                       style={{ objectPosition: `${(line?.focus ?? 0.5) * 100}% 50%`, filter: line && o.darken ? `brightness(${1 - o.darken * 0.9})` : undefined }}

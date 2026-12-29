@@ -1,6 +1,6 @@
-import { ReactNode, useCallback, useEffect, useRef, useState } from "react";
+import { ReactNode, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import { EditItem, EditTab } from "./EditTab";
+import { EditItem, EditTab, keptEdit } from "./EditTab";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open, save } from "@tauri-apps/plugin-dialog";
@@ -9,13 +9,14 @@ import { Template } from "./CaptionTemplates";
 import { Word } from "./captionEdit";
 import { CapStyle, DesignGroup, EngineGroup, ModelState } from "./CaptionPanel";
 import { CaptionTools, useCaptions } from "./useCaptions";
-import { TSel, Timeline } from "./Timeline";
+import { TRow, TSel, Timeline } from "./Timeline";
 import { loadCaptions, saveCaptions } from "./keep";
 import { TrailerTab } from "./TrailerTab";
-import { PreviewNote, usePreviewSource } from "./preview";
+import { PreviewNote, usePlayer, usePreviewSource } from "./preview";
 import { PlaceLayer } from "./Place";
 import { CaptionOverlay } from "./CaptionOverlay";
-import { AutoCutTab, Opened, Scene } from "./AutoCutTab";
+import { AutoCutTab, Opened, Scene, lastOpen } from "./AutoCutTab";
+import { saved, soon, useKept } from "./work";
 
 // ---------------------------------------------------------------- types
 type MediaInfo = {
@@ -82,12 +83,33 @@ function Spinner() {
   return <span className="spinner small" aria-hidden />;
 }
 
+type Tab = "sync" | "cut" | "captions" | "edit" | "trailer";
+/** What this side of the app was doing, kept between launches. */
+type Kept = {
+  tab: Tab; cutOpen: boolean; trailerItems: EditItem[];
+  sync: { clips: Item[]; recs: Item[]; report: Report | null; selectedClip: string | null; keepCam: boolean; fixDrift: boolean };
+  cap: { items: Item[]; sel: number; model: string; language: string; translate: boolean; tplId: string; scale: number; position: string; lines: number; wordsAt: number };
+};
+
+/** One caption in the list. Drawn again only when it changes, so an hour of captions doesn't slow the video down. */
+const CueRow = memo(function CueRow({ i, start, text, on, picked, act }: { i: number; start: number; text: string; on: boolean; picked: boolean; act: { current: { play: (t: number) => void; pick: (i: number) => void; text: (i: number, t: string) => void } } }) {
+  return (
+    <div data-cue={i} className={`cue ${on ? "on" : ""} ${picked ? "picked" : ""}`}>
+      <button className="cue-time" onClick={() => act.current.play(start + 0.01)} title="Play from here">{fmtTime(start, false)}</button>
+      <textarea value={text} rows={text.split("\n").length} onFocus={() => act.current.pick(i)} onChange={(e) => act.current.text(i, e.target.value)} aria-label={`Caption at ${fmtTime(start)}`} />
+    </div>
+  );
+});
+
 // ---------------------------------------------------------------- app
 export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNode; active: boolean }) {
-  const [tab, setTab] = useState<"sync" | "cut" | "captions" | "edit" | "trailer">("sync");
-  const [cutScene, setCutScene] = useState<Opened | null>(null);
-  const [trailerItems, setTrailerItems] = useState<EditItem[]>([]);
-  const [editItems, setEditItems] = useState<EditItem[]>([]);
+  const [was] = useState(() => saved<Kept>("video"));
+  const [tab, setTab] = useState<Tab>(was?.tab ?? "sync");
+  const [been, setBeen] = useState<Tab[]>([tab]);
+  if (!been.includes(tab)) setBeen([...been, tab]);
+  const [cutScene, setCutScene] = useState<Opened | null>(lastOpen);
+  const [trailerItems, setTrailerItems] = useState<EditItem[]>(was?.trailerItems ?? []);
+  const [editItems, setEditItems] = useState<EditItem[]>(keptEdit);
   const [toast, setToast] = useState<{ text: string; reveal?: string } | null>(null);
   const [dragOver, setDragOver] = useState(false);
   const activeRef = useRef(active);
@@ -96,24 +118,24 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
   tabRef.current = tab;
 
   // sync state
-  const [clips, setClips] = useState<Item[]>([]);
-  const [recs, setRecs] = useState<Item[]>([]);
-  const [report, setReport] = useState<Report | null>(null);
+  const [clips, setClips] = useState<Item[]>(was?.sync.clips ?? []);
+  const [recs, setRecs] = useState<Item[]>(was?.sync.recs ?? []);
+  const [report, setReport] = useState<Report | null>(was?.sync.report ?? null);
   const [syncing, setSyncing] = useState(false);
   const [step, setStep] = useState<Step | null>(null);
-  const [selectedClip, setSelectedClip] = useState<string | null>(null);
-  const [keepCam, setKeepCam] = useState(true);
-  const [fixDrift, setFixDrift] = useState(true);
+  const [selectedClip, setSelectedClip] = useState<string | null>(was?.sync.selectedClip ?? null);
+  const [keepCam, setKeepCam] = useState(was?.sync.keepCam ?? true);
+  const [fixDrift, setFixDrift] = useState(was?.sync.fixDrift ?? true);
   const [render, setRender] = useState<{ done: number; total: number; running: boolean; dir: string; failed: number } | null>(null);
 
   // captions state
-  const [capItems, setCapItems] = useState<Item[]>([]);
-  const [capSel, setCapSel] = useState(0);
+  const [capItems, setCapItems] = useState<Item[]>(was?.cap.items ?? []);
+  const [capSel, setCapSel] = useState(was?.cap.sel ?? 0);
   const [models, setModels] = useState<ModelState[]>([]);
-  const [model, setModel] = useState("accurate");
+  const [model, setModel] = useState(was?.cap.model ?? "accurate");
   const [download, setDownload] = useState<{ id: string; got: number; total: number } | null>(null);
-  const [language, setLanguage] = useState("auto");
-  const [translate, setTranslate] = useState(false);
+  const [language, setLanguage] = useState(was?.cap.language ?? "auto");
+  const [translate, setTranslate] = useState(was?.cap.translate ?? false);
   const [transcripts, setTranscripts] = useState<Record<string, Transcript>>({});
   const [capGen, setCapGen] = useState(0); // counts transcripts that arrived (new, or remembered)
   const [again, setAgain] = useState(false);
@@ -122,13 +144,17 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
   const [levels, setLevels] = useState<Record<string, number[]>>({});
   const [capRun, setCapRun] = useState<{ percent: number; latest: string } | null>(null);
   const [templates, setTemplates] = useState<Template[]>([]);
-  const [tplId, setTplId] = useState("classic");
-  const [scale, setScale] = useState(1);
-  const [position, setPosition] = useState(""); // "" = the template's own position
-  const [lines, setLines] = useState(0); // 0 = template default
-  const [wordsAt, setWordsAt] = useState(0); // 0 = template default
+  const [tplId, setTplId] = useState(was?.cap.tplId ?? "classic");
+  const [scale, setScale] = useState(was?.cap.scale ?? 1);
+  const [position, setPosition] = useState(was?.cap.position ?? ""); // "" = the template's own position
+  const [lines, setLines] = useState(was?.cap.lines ?? 0); // 0 = template default
+  const [wordsAt, setWordsAt] = useState(was?.cap.wordsAt ?? 0); // 0 = template default
   const burning: string | null = null;
-  const [now, setNow] = useState(0);
+  useKept("video", {
+    tab, cutOpen: !!cutScene, trailerItems, sync: { clips, recs, report, selectedClip, keepCam, fixDrift },
+    cap: { items: capItems, sel: capSel, model, language, translate, tplId, scale, position, lines, wordsAt },
+  }, [tab, !!cutScene, trailerItems, clips, recs, report, selectedClip, keepCam, fixDrift, capItems, capSel, model, language, translate, tplId, scale, position, lines, wordsAt]);
+  const [activeCue, setActiveCue] = useState(-1);
   const videoRef = useRef<HTMLVideoElement & HTMLAudioElement>(null);
   const playerRef = useRef<HTMLDivElement>(null);
   const [videoBox, setVideoBox] = useState({ w: 0, h: 0, top: 0, left: 0 });
@@ -317,8 +343,7 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
   }, [capItem?.path, !!capItem?.info]);
   useEffect(() => {
     if (!capItem?.info || !transcript) return;
-    const t = setTimeout(() => saveCaptions(capItem.path, capItem.info!.duration, transcript), 700);
-    return () => clearTimeout(t);
+    soon(`captions:${capItem.path}`, () => saveCaptions(capItem.path, capItem.info!.duration, transcript));
   }, [capItem, transcript]);
   useEffect(() => {
     if (tab !== "captions" || !capItem || levels[capItem.path]) return;
@@ -386,10 +411,26 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
     }
   };
 
-  const capSource = usePreviewSource(capItem?.kind === "video" ? capItem.path : undefined);
-  const activeCue = itemCues.findIndex((c) => now >= c.start && now < c.end);
+  const capLive = active && tab === "captions";
+  const capSource = usePreviewSource(capItem?.kind === "video" ? capItem.path : undefined, capLive);
+  usePlayer(videoRef, capItem?.path, capItem?.kind === "video" ? capSource.url : capItem ? convertFileSrc(capItem.path) : "", capLive, tab === "captions" ? capItem?.kind : null);
+  // only a change of caption is worth redrawing for; the overlay and timeline follow the video themselves
+  const atTime = (t: number) => setActiveCue(itemCues.findIndex((c) => t >= c.start && t < c.end));
+  useEffect(() => atTime(videoRef.current?.currentTime ?? 0), [itemCues]);
+  const cueAct = useRef({ play: (_: number) => {}, pick: (_: number) => {}, text: (_: number, __: string) => {} });
+  cueAct.current = {
+    play: (t) => { if (videoRef.current) { videoRef.current.currentTime = t; videoRef.current.play().catch(() => {}); } },
+    pick: (i) => setCapPick({ row: "captions", id: i }),
+    text: (i, t) => caps.text(i, t),
+  };
+  const capRows = useMemo<TRow[]>(() => [
+    { id: "captions", label: "Captions", height: 40, items: itemCues.map((c, i) => ({ id: i, start: c.start, end: c.end, text: c.text.replace(/\n/g, " ") })), onAdd: (t) => setCapPick({ row: "captions", id: capsRef.current.add(t) }) },
+    { id: "sound", label: "Sound", height: 44, levels: { perSec: 25, data: (capItem && levels[capItem.path]) || [] } },
+  ], [itemCues, levels, capItem]);
+  const capsRef = useRef(caps);
+  capsRef.current = caps;
   const capClock = useCallback(() => videoRef.current?.currentTime ?? 0, []);
-  const capSeek = (t: number) => { if (videoRef.current) { videoRef.current.currentTime = t; setNow(t); } };
+  const capSeek = (t: number) => { if (videoRef.current) { videoRef.current.currentTime = t; atTime(t); } };
   useEffect(() => {
     if (tab !== "captions" || !active) return;
     const k = (e: KeyboardEvent) => {
@@ -410,7 +451,7 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
   useEffect(() => {
     if (activeCue < 0) return;
     const el = cueListRef.current?.querySelector<HTMLElement>(`[data-cue="${activeCue}"]`);
-    el?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    el?.scrollIntoView({ block: "nearest" });
   }, [activeCue]);
 
   const engineDownload = modelState && !modelState.downloaded && (
@@ -481,7 +522,8 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
         </div>
       </header>
 
-      {tab === "cut" ? (
+      {/* a tab that was opened stays, out of sight, so coming back finds everything as it was */}
+      {been.includes("cut") && <div className="keep" hidden={tab !== "cut"}>
         <AutoCutTab
           open={cutScene}
           setOpen={setCutScene}
@@ -494,12 +536,13 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
           } : null}
           toSync={() => setTab("sync")}
           toast={(text, reveal) => setToast({ text, reveal })}
-          visible={active}
+          visible={active && tab === "cut"}
           cap={{ ...capStyle, engineDownload }}
           ready={!!modelState?.downloaded}
           capRun={capRun}
         />
-      ) : tab === "trailer" ? (
+      </div>}
+      {been.includes("trailer") && <div className="keep" hidden={tab !== "trailer"}>
         <TrailerTab
           items={trailerItems}
           setItems={setTrailerItems}
@@ -511,11 +554,13 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
           needEngine={<><p className="save-hint">To find lines by itself, JoshGrade needs its speech engine.</p>{engineDownload}</>}
           toast={(text) => setToast({ text })}
           addVideos={() => pick("video")}
-          visible={active}
+          visible={active && tab === "trailer"}
         />
-      ) : tab === "edit" ? (
-        <EditTab items={editItems} setItems={setEditItems} toast={(text) => setToast({ text })} />
-      ) : tab === "sync" ? (
+      </div>}
+      {been.includes("edit") && <div className="keep" hidden={tab !== "edit"}>
+        <EditTab items={editItems} setItems={setEditItems} toast={(text) => setToast({ text })} visible={active && tab === "edit"} />
+      </div>}
+      {tab === "sync" ? (
         <>
           {/* ---------- inputs */}
           <aside className="strip media-lists" aria-label="Files to sync">
@@ -686,7 +731,7 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
             )}
           </section>
         </>
-      ) : (
+      ) : tab === "captions" && (
         <>
           {/* ================= CAPTIONS ================= */}
           <aside className="strip media-lists" aria-label="Videos to caption">
@@ -725,11 +770,11 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
               <div className="cap-layout">
                 <div className="player" ref={playerRef}>
                   {capItem.kind === "video" ? (
-                    <video ref={videoRef} src={capSource.url} controls onTimeUpdate={(e) => setNow(e.currentTarget.currentTime)} onSeeked={(e) => setNow(e.currentTarget.currentTime)} onPlay={() => setCapPlaying(true)} onPause={() => setCapPlaying(false)} onEnded={() => setCapPlaying(false)} />
+                    <video ref={videoRef} preload="auto" controls onTimeUpdate={(e) => atTime(e.currentTarget.currentTime)} onSeeked={(e) => atTime(e.currentTarget.currentTime)} onPlay={() => setCapPlaying(true)} onPause={() => setCapPlaying(false)} onEnded={() => setCapPlaying(false)} />
                   ) : (
                     <div className="audio-only">
                       <span>♪ {baseName(capItem.path)}</span>
-                      <audio ref={videoRef} src={convertFileSrc(capItem.path)} controls onTimeUpdate={(e) => setNow(e.currentTarget.currentTime)} onSeeked={(e) => setNow(e.currentTarget.currentTime)} onPlay={() => setCapPlaying(true)} onPause={() => setCapPlaying(false)} onEnded={() => setCapPlaying(false)} />
+                      <audio ref={videoRef} preload="auto" controls onTimeUpdate={(e) => atTime(e.currentTarget.currentTime)} onSeeked={(e) => atTime(e.currentTarget.currentTime)} onPlay={() => setCapPlaying(true)} onPause={() => setCapPlaying(false)} onEnded={() => setCapPlaying(false)} />
                     </div>
                   )}
                   {!!itemCues.length && tpl && (
@@ -763,10 +808,7 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
                       onSeek={capSeek}
                       onGrab={(_, id, how, d, done) => caps.grab(id, how, d, done)}
                       onOpen={(_, id) => { capSeek(itemCues[id].start + 0.01); videoRef.current?.play().catch(() => {}); }}
-                      rows={[
-                        { id: "captions", label: "Captions", height: 40, items: itemCues.map((c, i) => ({ id: i, start: c.start, end: c.end, text: c.text.replace(/\n/g, " ") })), onAdd: (t) => setCapPick({ row: "captions", id: caps.add(t) }) },
-                        { id: "sound", label: "Sound", height: 44, levels: { perSec: 25, data: levels[capItem.path] ?? [] } },
-                      ]}
+                      rows={capRows}
                       tools={<>
                         <CaptionTools c={caps} sel={pickedCue} setSel={(i) => setCapPick(i === null ? null : { row: "captions", id: i })} now={capClock} />
                         <span className="sep" />
@@ -774,14 +816,7 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
                       </>}
                     />
                     <div className="cue-list" ref={cueListRef}>
-                      {itemCues.map((c, i) => (
-                        <div key={i} data-cue={i} className={`cue ${i === activeCue ? "on" : ""} ${i === pickedCue ? "picked" : ""}`}>
-                          <button className="cue-time" onClick={() => { if (videoRef.current) { videoRef.current.currentTime = c.start + 0.01; videoRef.current.play().catch(() => {}); } }} title="Play from here">
-                            {fmtTime(c.start, false)}
-                          </button>
-                          <textarea value={c.text} rows={c.text.split("\n").length} onFocus={() => setCapPick({ row: "captions", id: i })} onChange={(e) => caps.text(i, e.target.value)} aria-label={`Caption at ${fmtTime(c.start)}`} />
-                        </div>
-                      ))}
+                      {itemCues.map((c, i) => <CueRow key={i} i={i} start={c.start} text={c.text} on={i === activeCue} picked={i === pickedCue} act={cueAct} />)}
                     </div>
                     </>
                   ) : (

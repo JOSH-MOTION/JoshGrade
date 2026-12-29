@@ -10,6 +10,7 @@ import { CurveEditor, Curves, freshCurves } from "./CurveEditor";
 import { Crop, cropActive, cropToAspect, fitCrop, freshCrop, Viewer } from "./Viewer";
 import { type Spot, type SpotKind } from "./Spots";
 import { GpuGrade } from "./Gpu";
+import { soon } from "./work";
 import { GradeWheel, type Wheel } from "./GradeWheel";
 import { Brush, KINDS, Mask, MaskAdjust, MaskKind, freshMaskAdjust, isAi, newMask } from "./Masks";
 
@@ -160,7 +161,8 @@ const freshRetouch = (): Retouch => ({ enabled: false, blemishes: 1, smooth: 0.4
 const PROCESS = 2;
 /** New photos start on the current engine; the profile carries over from the last photo only if that was on it too. */
 const forNewPhoto = (s: Settings): Settings => ({ ...s, process: PROCESS, profile: s.process === PROCESS && s.profile ? s.profile : "camera" });
-const freshSettings = (): Settings => ({ auto: true, look: "natural", strength: 1, adjust: freshAdjust(), retouch: freshRetouch(), crop: freshCrop(), curves: freshCurves(), detail: freshDetail(), masks: [], lens: freshLens(), spots: [], process: PROCESS, profile: "camera" });
+// Auto is off until it is clicked; then the next photos take it over like every other setting.
+const freshSettings = (): Settings => ({ auto: false, look: "normal", strength: 1, adjust: freshAdjust(), retouch: freshRetouch(), crop: freshCrop(), curves: freshCurves(), detail: freshDetail(), masks: [], lens: freshLens(), spots: [], process: PROCESS, profile: "camera" });
 const clone = <T,>(s: T): T => JSON.parse(JSON.stringify(s));
 
 const EXTENSIONS = [
@@ -692,7 +694,7 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
         if (c.settings) setSettingsMap((m) => ({ ...c.settings, ...m }));
         if (c.marks) setMarks((m) => ({ ...c.marks, ...m }));
         if (c.snapshots) setSnapshots((m) => ({ ...c.snapshots, ...m }));
-        if (c.lastUsed) setLastUsed(normalize(c.lastUsed));
+        if (c.lastUsed) setLastUsed({ ...normalize(c.lastUsed), auto: c.v >= 2 ? c.lastUsed.auto : false });
         if (Array.isArray(c.photos) && c.photos.length) {
           pendingSel.current = c.selected ?? null;
           addPaths(c.photos, true);
@@ -711,13 +713,12 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
   }, [photos]);
   useEffect(() => {
     if (!catalogReady.current) return;
-    const t = setTimeout(() => {
+    soon("photos", () => {
       const keep = new Set(photos.map((p) => p.path));
       // keep edits for photos that were removed from the list too (they come back if re-added)
-      const json = JSON.stringify({ v: 1, photos: photos.map((p) => p.path), selected: current?.path ?? null, settings: settingsMap, marks, snapshots, lastUsed, n: keep.size });
-      invoke("catalog_save", { json }).catch(() => {});
+      const json = JSON.stringify({ v: 2, photos: photos.map((p) => p.path), selected: current?.path ?? null, settings: settingsMap, marks, snapshots, lastUsed, n: keep.size });
+      return invoke("catalog_save", { json });
     }, 1200);
-    return () => clearTimeout(t);
   }, [photos.length, current?.path, settingsMap, marks, snapshots, lastUsed]);
 
   // ---------- ratings, flags and the filter
@@ -781,6 +782,16 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
     const r = await open({ directory: true });
     if (typeof r === "string") addPaths([r]);
   };
+
+  // while the video side is open, the photos don't sit in memory
+  useEffect(() => {
+    if (active) return;
+    const t = setTimeout(() => {
+      if (prefetchTimer.current) clearTimeout(prefetchTimer.current);
+      invoke("photos_rest").catch(() => {});
+    }, 5000);
+    return () => clearTimeout(t);
+  }, [active]);
 
   // ---------- live preview
   // One render at a time, always of the latest settings: while one is being made, slider
@@ -1590,7 +1601,11 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
             <h2>Light</h2>
             <label className="switch">
               <Tip k="s_auto" align="right"><span>Auto grade</span></Tip>
-              <input type="checkbox" role="switch" checked={settings.auto} onChange={(e) => update((s) => void (s.auto = e.target.checked))} />
+              <input type="checkbox" role="switch" checked={settings.auto} onChange={(e) => update((s) => {
+                s.auto = e.target.checked;
+                // the first click on an untouched photo also gives the usual gentle finish
+                if (s.auto && s.look === "normal" && JSON.stringify(s.adjust) === JSON.stringify(freshAdjust())) s.look = "natural";
+              })} />
               <span className="switch-ui" aria-hidden />
             </label>
           </div>

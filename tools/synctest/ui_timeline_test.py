@@ -11,8 +11,11 @@ def cutrun(*a):
     if r.returncode: raise RuntimeError(r.stderr[-400:])
     return r.stdout
 base_engine = engine
+WORK = {}
 def engine(cmd, args):
     a = json.loads(args.replace('"/v/', '"' + V + '/')); SEEN[cmd] = a
+    if cmd == "work_load": return json.dumps(WORK)
+    if cmd == "work_save": WORK[a["key"]] = json.loads(args)["json"]; return "null"
     if cmd == "cut_open_videos": return cutrun("json", "videos", tmp(a))
     if cmd == "cut_levels": return cutrun("json", "levels", tmp(a))
     if cmd == "cut_plan": return cutrun("json", "plan", tmp(a))
@@ -21,7 +24,7 @@ def engine(cmd, args):
     if cmd == "cut_transcribe": return json.dumps({"language": "en", "duration": 1, "words": words})
     if cmd == "job_autocut": return "7"
     return base_engine(cmd, args)
-MOCK = MOCK.replace("if(['caption_cues'", "if(cmd==='sound_levels') return Array.from({length:900},(_,i)=>Math.abs(Math.sin(i/7))*.6);\n  if(cmd==='cut_graded_frame') return null;\n  if(['cut_open_videos','cut_levels','cut_plan','lower_layout','cut_describe','cut_transcribe','job_autocut','caption_cues'")
+MOCK = MOCK.replace("if(['caption_cues'", "if(cmd==='sound_levels') return Array.from({length:900},(_,i)=>Math.abs(Math.sin(i/7))*.6);\n  if(cmd==='cut_graded_frame') return null;\n  if(cmd==='work_missing') return []; if(cmd==='preview_source') return {src:args.path,reason:null};\n  if(['work_load','work_save','cut_open_videos','cut_levels','cut_plan','lower_layout','cut_describe','cut_transcribe','job_autocut','caption_cues'")
 with sync_playwright() as p:
     b = getattr(p, ENGINE).launch(); cx = b.new_context(viewport={"width": 1440, "height": 860}); pg = cx.new_page()
     time.sleep = lambda s: pg.wait_for_timeout(s * 1000)  # so the engine can answer meanwhile
@@ -82,6 +85,6 @@ with sync_playwright() as p:
         t = i / 25; inside = any(c["start"] + .16 < t < c["end"] - .16 for c in cp["cues"]); outside = not any(c["start"] - .06 < t < c["end"] + .06 for c in cp["cues"])
         if inside or outside: tot += 1; wrong += bool(on[i]) != inside
     ok("export shows each caption at its time", tot > 300 and wrong <= tot * .01, f"{wrong} of {tot} frames wrong")
-    time.sleep(1); enter("Timeline"); pg.get_by_role("button", name=re.compile("Continue")).click(); time.sleep(2); ok("the whole edit is remembered", len(items("picture")) == 2 and len(items("names")) == 1 and "Kwame" in " ".join(i["text"] for i in items("captions")))
+    time.sleep(1); enter("Timeline"); time.sleep(2); ok("the whole edit is remembered", len(items("picture")) == 2 and len(items("names")) == 1 and "Kwame" in " ".join(i["text"] for i in items("captions")))
     ok("no page errors", not [e for e in errs if "abort" not in e.lower()], errs[:3]); b.close()
 sys.exit(0 if all(checks) else 1)

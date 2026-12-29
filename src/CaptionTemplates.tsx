@@ -175,7 +175,7 @@ export function TemplateTile({ tpl, selected, onPick }: { tpl: Template; selecte
   const [hover, setHover] = useState(false);
   const [t, setT] = useState(1.0);
   const [loop, setLoop] = useState(0);
-  const playing = hover || selected;
+  const playing = hover; // a tile that moves all the time takes power from the video
   useEffect(() => {
     if (!playing) {
       setT(1.0);

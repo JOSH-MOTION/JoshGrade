@@ -82,12 +82,13 @@ with sync_playwright() as p:
         return plan["cuts"][-1]["end"]
     g = geo(); pps = (g["x"][-1][1] - g["l"] + 1) / total
     # play and compare what is on screen with the playhead and the plan
-    pg.keyboard.press("Space"); seen = []; t0 = time.time()
+    pg.evaluate("window.seeks=0;document.addEventListener('seeking',()=>window.seeks++,true)"); pg.keyboard.press("Space"); seen = []; t0 = time.time()
     while time.time() - t0 < 50:
         k = stamp(pg); u = pg.evaluate("new DOMMatrix(getComputedStyle(document.querySelector('.tml-head')).transform).m41") / pps
         seen.append((k / 25, shared(u))); time.sleep(.25)
         if seen[-1][1] > 45: break
     lag = [abs(s[0] - s[1]) for s in seen]; good = np.mean([l < .35 for l in lag]); ok("picture follows the playhead", good > .9, f"{good:.2f} of {len(lag)} looks, median {np.median(lag)*1000:.0f} ms, worst {max(lag):.2f}s")
+    k = pg.evaluate("seeks"); ok("no needless seeking", k <= n * 2 + 3, f"{k} for {n} shots")
     cams = [next(c["camera"] for c in plan["cuts"] if s[1] <= c["end"]) for s in seen]; ok("both cameras shown while playing", len(set(cams)) == 2)
     ok("jumps over the silence", not any(29.5 < s[1] < 31.5 for s in seen))
     pg.keyboard.press("Space"); time.sleep(.6); pg.screenshot(path=V + "/c3.png")

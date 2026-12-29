@@ -196,9 +196,9 @@ fn png_url(img: &image::RgbaImage) -> Result<String, String> {
     Ok(format!("data:image/png;base64,{}", base64::engine::general_purpose::STANDARD.encode(buf.into_inner())))
 }
 
-/// Photos kept decoded at once: the one being edited, its neighbours and a few recent ones.
+/// Photos kept decoded at once: the one being edited and its neighbours.
 /// Each holds about 25–70 MB (more with retouch or AI masks).
-const CACHE_PHOTOS: usize = 5;
+const CACHE_PHOTOS: usize = 3;
 
 fn cached(state: &AppState, path: &str, pv: u8, profile: &str) -> Result<Arc<Entry>, String> {
     // version 1 always followed the camera's JPEG
@@ -744,6 +744,52 @@ fn catalog_save(app: tauri::AppHandle, json: String) -> Result<(), String> {
     std::fs::rename(&tmp, &f).map_err(|e| e.to_string())
 }
 
+fn work_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
+    use tauri::Manager;
+    Ok(app.path().app_data_dir().map_err(|e| e.to_string())?.join("work"))
+}
+
+/// The video work in progress (timeline, captions, edits), read once when the app starts.
+#[tauri::command]
+fn work_load(app: tauri::AppHandle) -> HashMap<String, String> {
+    let Ok(rd) = work_dir(&app).and_then(|d| std::fs::read_dir(d).map_err(|e| e.to_string())) else { return HashMap::new() };
+    rd.flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter_map(|p| Some((p.file_stem()?.to_string_lossy().into_owned(), std::fs::read_to_string(&p).ok()?)))
+        .collect()
+}
+
+#[tauri::command]
+async fn work_save(app: tauri::AppHandle, key: String, json: String) -> Result<(), String> {
+    if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err("bad name".into());
+    }
+    let d = work_dir(&app)?;
+    blocking(move || {
+        std::fs::create_dir_all(&d).map_err(|e| e.to_string())?;
+        // write then rename, so a crash never leaves half a file
+        let tmp = d.join(format!("{key}.tmp"));
+        std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, d.join(format!("{key}.json"))).map_err(|e| e.to_string())
+    })
+    .await
+}
+
+/// Which of these files can't be reached now.
+#[tauri::command]
+async fn work_missing(paths: Vec<String>) -> Vec<String> {
+    blocking(move || Ok(paths.into_iter().filter(|p| !Path::new(p).exists()).collect())).await.unwrap_or_default()
+}
+
+/// Let go of the decoded photos (the photo side isn't on screen); they are decoded again when needed.
+#[tauri::command]
+fn photos_rest(state: St<'_>) {
+    state.cache.lock().unwrap().clear();
+    state.order.lock().unwrap().clear();
+    *state.full.lock().unwrap() = None;
+}
+
 #[derive(Serialize)]
 struct RetouchModel {
     ready: bool,
@@ -847,6 +893,10 @@ fn main() {
             grade_lut,
             catalog_load,
             catalog_save,
+            work_load,
+            work_save,
+            work_missing,
+            photos_rest,
             look_thumbs,
             export_lut,
             save_photo,

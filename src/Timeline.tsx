@@ -1,4 +1,4 @@
-import { ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ReactNode, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 export type TItem = {
   id: number;
@@ -32,6 +32,32 @@ const label = (t: number, step: number) => {
   return `${h ? `${h}:${String(m).padStart(2, "0")}` : m}:${step < 1 ? s.toFixed(1).padStart(4, "0") : String(Math.round(s)).padStart(2, "0")}`;
 };
 const HEAD = 76; // width of the row names
+
+type Act = { down: (e: React.PointerEvent, row: string, it: TItem) => void; move: (e: React.PointerEvent) => void; up: () => void; open: (row: string, id: number) => void };
+/** The blocks of one row. Drawn again only when they change, not while the video plays. */
+const Blocks = memo(function Blocks({ row, items, pps, t0, t1, chosen, act }: { row: string; items: TItem[]; pps: number; t0: number; t1: number; chosen: number | null; act: { current: Act } }) {
+  return (
+    <>
+      {items.map((i) => i.end > t0 && i.start < t1 && (
+        <div
+          key={i.id}
+          className={`tml-item ${chosen === i.id ? "on" : ""} ${i.fixed ? "fixed" : ""}`}
+          data-id={i.id}
+          title={i.title ?? i.text}
+          style={{ left: HEAD + i.start * pps, width: Math.max(2, (i.end - i.start) * pps - 1), background: i.color }}
+          onPointerDown={(e) => act.current.down(e, row, i)}
+          onPointerMove={(e) => act.current.move(e)}
+          onPointerUp={() => act.current.up()}
+          onPointerCancel={() => act.current.up()}
+          onDoubleClick={() => act.current.open(row, i.id)}
+        >
+          {i.flag && <i aria-hidden>!</i>}
+          <span>{i.text}</span>
+        </div>
+      ))}
+    </>
+  );
+});
 
 /**
  * An editing timeline: rows of blocks that can be dragged and trimmed, a ruler to scrub, and a
@@ -103,12 +129,15 @@ export function Timeline({ length, now, playing, rows, marks = [], sel, onSelect
   const held = useRef(0);
   useEffect(() => {
     let raf = 0;
+    let was = -1;
     const f = () => {
+      raf = requestAnimationFrame(f);
       const el = box.current;
       const x = now() * pps;
+      if (x === was) return;
+      was = x;
       if (head.current) head.current.style.transform = `translateX(${x}px)`;
       if (el && playing && performance.now() > held.current && (x < el.scrollLeft || x > el.scrollLeft + room - 30)) el.scrollLeft = Math.max(0, x - 40);
-      raf = requestAnimationFrame(f);
     };
     raf = requestAnimationFrame(f);
     return () => cancelAnimationFrame(raf);
@@ -163,14 +192,14 @@ export function Timeline({ length, now, playing, rows, marks = [], sel, onSelect
       for (const m of mine) if (Math.abs(t - m) * pps < 7 && (!best || Math.abs(t - m) < Math.abs(best[0]))) best = [t - m, t];
     return best ? ([d + best[0], best[1]] as const) : ([d, null] as const);
   };
-  const down = (e: React.PointerEvent, row: TRow, it: TItem) => {
+  const down = (e: React.PointerEvent, row: string, it: TItem) => {
     if (e.button) return;
     e.stopPropagation();
     const r = e.currentTarget.getBoundingClientRect();
     const grip = Math.min(9, r.width / 4);
     const how = it.fixed ? "move" : e.clientX - r.left < grip ? "start" : r.right - e.clientX < grip ? "end" : "move";
-    drag.current = { row: row.id, id: it.id, how, x: e.clientX, start: it.start, end: it.end, on: false, d: 0 };
-    onSelect({ row: row.id, id: it.id });
+    drag.current = { row, id: it.id, how, x: e.clientX, start: it.start, end: it.end, on: false, d: 0 };
+    onSelect({ row, id: it.id });
     if (!it.fixed) e.currentTarget.setPointerCapture(e.pointerId);
   };
   const move = (e: React.PointerEvent) => {
@@ -189,6 +218,9 @@ export function Timeline({ length, now, playing, rows, marks = [], sel, onSelect
     setSnap(null);
     if (g?.on) onGrab(g.row, g.id, g.how, g.d, true);
   };
+
+  const act = useRef<Act>(null!);
+  act.current = { down, move, up, open: (row, id) => onOpen?.(row, id) };
 
   const scrub = (e: React.PointerEvent) => {
     const x = e.clientX - box.current!.getBoundingClientRect().left - HEAD + box.current!.scrollLeft;
@@ -233,23 +265,7 @@ export function Timeline({ length, now, playing, rows, marks = [], sel, onSelect
               <span className="tml-name">{r.label}</span>
               {r.levels && <canvas ref={(c) => { wave.current[r.id] = c; }} style={{ left: HEAD, width: room, height: r.height - 6 }} aria-hidden />}
               {!r.items?.length && !r.levels && r.hint && <span className="tml-hint" style={{ left: HEAD }}>{r.hint}</span>}
-              {r.items?.map((i) => i.end > t0 && i.start < t1 && (
-                <div
-                  key={i.id}
-                  className={`tml-item ${sel?.row === r.id && sel.id === i.id ? "on" : ""} ${i.fixed ? "fixed" : ""}`}
-                  data-id={i.id}
-                  title={i.title ?? i.text}
-                  style={{ left: HEAD + i.start * pps, width: Math.max(2, (i.end - i.start) * pps - 1), background: i.color }}
-                  onPointerDown={(e) => down(e, r, i)}
-                  onPointerMove={move}
-                  onPointerUp={up}
-                  onPointerCancel={up}
-                  onDoubleClick={() => onOpen?.(r.id, i.id)}
-                >
-                  {i.flag && <i aria-hidden>!</i>}
-                  <span>{i.text}</span>
-                </div>
-              ))}
+              {r.items && <Blocks row={r.id} items={r.items} pps={pps} t0={t0} t1={t1} chosen={sel?.row === r.id ? sel.id : null} act={act} />}
               {r === rows.find((x) => x.id === "picture") && marks.map((m, i) => m.t > t0 && m.t < t1 && (
                 <button key={i} className={`tml-mark ${m.on ? "on" : ""}`} title={m.title} aria-label={m.title} style={{ left: HEAD + m.t * pps }} onPointerDown={(e) => e.stopPropagation()} onClick={m.onClick} />
               ))}

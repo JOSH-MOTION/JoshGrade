@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { save } from "@tauri-apps/plugin-dialog";
-import { PreviewNote, usePreviewSource } from "./preview";
+import { PreviewNote, usePlayer, usePreviewSource } from "./preview";
+import { missingFiles, saved, useKept } from "./work";
 
 type MediaInfo = { path: string; duration: number; has_video: boolean; has_audio: boolean; width: number; height: number; fps_num: number; fps_den: number };
 export type EditItem = { path: string; kind: "video" | "audio"; info?: MediaInfo | null };
@@ -38,29 +39,31 @@ function keepOnly(keep: Seg[], a: number, b: number): Seg[] {
   return keep.map((s) => ({ start: Math.max(s.start, a), end: Math.min(s.end, b) })).filter((s) => s.end - s.start > 0.04);
 }
 
-/** The edit survives a visit to another tab. */
-let remembered: Clip[] = [];
+type Kept = { clips: Clip[]; sel: number; grade: { on: boolean; auto: boolean; look: string; strength: number }; voice: boolean; pauseOpts: { db: number; min: number; pad: number } };
+/** The clips of the edit that was open last time. */
+export const keptEdit = (): EditItem[] => (saved<Kept>("edit")?.clips ?? []).map((c) => ({ path: c.path, kind: "video", info: c.info }));
 
-export function EditTab({ items, setItems, toast }: { items: EditItem[]; setItems: (f: (p: EditItem[]) => EditItem[]) => void; toast: (t: string) => void }) {
-  const [clips, setClips] = useState<Clip[]>(() => remembered);
-  useEffect(() => {
-    remembered = clips;
-  }, [clips]);
-  const [sel, setSel] = useState(0);
+export function EditTab({ items, setItems, toast, visible }: { items: EditItem[]; setItems: (f: (p: EditItem[]) => EditItem[]) => void; toast: (t: string) => void; visible: boolean }) {
+  const [clips, setClips] = useState<Clip[]>(() => saved<Kept>("edit")?.clips ?? []);
+  const [sel, setSel] = useState(() => saved<Kept>("edit")?.sel ?? 0);
   const [inPt, setIn] = useState<number | null>(null);
   const [outPt, setOut] = useState<number | null>(null);
   const [now, setNow] = useState(0);
   const [skipCuts, setSkipCuts] = useState(true);
   const [looks, setLooks] = useState<Look[]>([]);
-  const [grade, setGrade] = useState({ on: false, auto: true, look: "natural", strength: 1 });
+  const [grade, setGrade] = useState(() => saved<Kept>("edit")?.grade ?? { on: false, auto: true, look: "natural", strength: 1 });
   const [gradeFrame, setGradeFrame] = useState<string | null>(null);
   const [showGrade, setShowGrade] = useState(true);
   const [paused, setPaused] = useState(true);
-  const [pauseOpts, setPauseOpts] = useState({ db: -35, min: 0.6, pad: 0.15 });
+  const [pauseOpts, setPauseOpts] = useState(() => saved<Kept>("edit")?.pauseOpts ?? { db: -35, min: 0.6, pad: 0.15 });
   const [finding, setFinding] = useState(false);
   const videoRef = useRef<HTMLVideoElement>(null);
-  const nowRef = useRef({ path: "", t: 0 });
-  const [voice, setVoice] = useState(false);
+  const [voice, setVoice] = useState(() => saved<Kept>("edit")?.voice ?? false);
+  useKept("edit", { clips, sel, grade, voice, pauseOpts }, [clips, sel, grade, voice, pauseOpts]);
+  useEffect(() => {
+    missingFiles(clips.map((c) => c.path)).then((m) => m.length && toast(`${baseName(m[0])} can't be reached. Plug in its drive. Your edit is kept.`));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // new files from the toolbar / drops -> clips
   useEffect(() => {
@@ -80,7 +83,8 @@ export function EditTab({ items, setItems, toast }: { items: EditItem[]; setItem
 
   const clip = clips[sel] as Clip | undefined;
   const kept = clip ? keptOf(clip) : [];
-  const source = usePreviewSource(clip?.path);
+  const source = usePreviewSource(clip?.path, visible);
+  usePlayer(videoRef, clip?.path, source.url, visible);
   const total = clips.reduce((a, c) => a + keptLen(c), 0);
 
   const setKeep = useCallback((f: (k: Seg[], c: Clip) => Seg[] | null) => {
@@ -90,9 +94,8 @@ export function EditTab({ items, setItems, toast }: { items: EditItem[]; setItem
   // Preview the edit: playback jumps over the parts that are cut.
   const onTime = () => {
     const v = videoRef.current;
-    if (!v || !clip) return;
+    if (!v || !clip || !v.getAttribute("src")) return;
     const t = v.currentTime;
-    nowRef.current = { path: clip.path, t };
     setNow(t);
     if (skipCuts && !v.paused && clip.keep) {
       const inside = kept.some((s) => t >= s.start - 0.01 && t < s.end);
@@ -107,7 +110,7 @@ export function EditTab({ items, setItems, toast }: { items: EditItem[]; setItem
   // Graded preview frame (when paused, so it doesn't fight playback).
   const gradeKey = JSON.stringify(grade);
   useEffect(() => {
-    if (!clip || !grade.on || !paused) {
+    if (!clip || !grade.on || !paused || !visible) {
       setGradeFrame(null);
       return;
     }
@@ -122,7 +125,7 @@ export function EditTab({ items, setItems, toast }: { items: EditItem[]; setItem
       clearTimeout(t);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clip?.path, gradeKey, paused, Math.round(now * 4)]);
+  }, [clip?.path, gradeKey, paused, visible, Math.round(now * 4)]);
 
   // I / O / X keys like an editor
   useEffect(() => {
@@ -276,13 +279,7 @@ export function EditTab({ items, setItems, toast }: { items: EditItem[]; setItem
             <div className="edit-player">
               <video
                 ref={videoRef}
-                key={source.url}
-                src={source.url}
-                onLoadedMetadata={(e) => {
-                  // the light copy takes over where the original was
-                  const at = nowRef.current;
-                  if (at.path === clip.path && at.t > 0.1) e.currentTarget.currentTime = at.t;
-                }}
+                preload="auto"
                 onTimeUpdate={onTime}
                 onPlay={() => setPaused(false)}
                 onPause={() => setPaused(true)}

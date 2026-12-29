@@ -12,6 +12,18 @@ pub struct Tools {
     pub ffprobe: PathBuf,
 }
 
+/// Run a helper program without a black window popping up on Windows.
+pub fn command(exe: &Path) -> Command {
+    #[allow(unused_mut)]
+    let mut c = Command::new(exe);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        c.creation_flags(0x0800_0000);
+    }
+    c
+}
+
 impl Tools {
     /// Find ffmpeg/ffprobe: next to this program (bundled app), then $JOSHGRADE_FFMPEG_DIR,
     /// then common install locations and $PATH.
@@ -40,14 +52,14 @@ impl Tools {
     }
 
     pub fn ffmpeg_cmd(&self) -> Command {
-        let mut c = Command::new(&self.ffmpeg);
+        let mut c = command(&self.ffmpeg);
         c.args(["-hide_banner", "-nostdin", "-loglevel", "error"]);
         c
     }
 
     /// Whether this ffmpeg can burn subtitles into video (needs libass).
     pub fn can_burn_subtitles(&self) -> bool {
-        Command::new(&self.ffmpeg)
+        command(&self.ffmpeg)
             .args(["-hide_banner", "-filters"])
             .output()
             .map(|o| String::from_utf8_lossy(&o.stdout).contains(" subtitles "))
@@ -90,7 +102,7 @@ impl MediaInfo {
 }
 
 pub fn probe(tools: &Tools, path: &Path) -> Result<MediaInfo, Error> {
-    let out = Command::new(&tools.ffprobe)
+    let out = command(&tools.ffprobe)
         .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
         .arg(path)
         .output()?;

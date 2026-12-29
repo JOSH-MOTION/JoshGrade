@@ -102,7 +102,7 @@ pub fn clean(keep: &[Segment], duration: f64) -> Vec<Segment> {
 
 /// Hardware H.264 on Macs (fast, cool laptop), x264 elsewhere.
 pub fn video_codec(tools: &Tools, w: u32, h: u32, fps: f64) -> Vec<String> {
-    let has_vt = std::process::Command::new(&tools.ffmpeg)
+    let has_vt = crate::ffmpeg::command(&tools.ffmpeg)
         .args(["-hide_banner", "-encoders"])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).contains("h264_videotoolbox"))
@@ -291,7 +291,7 @@ pub fn run_with_progress(mut cmd: std::process::Command, total: f64, cancel: &At
 
 /// Find pauses: stretches quieter than `threshold_db` for at least `min_len` seconds.
 pub fn find_silences(tools: &Tools, input: &Path, threshold_db: f64, min_len: f64, cancel: &AtomicBool) -> Result<Vec<Segment>, Error> {
-    let mut cmd = std::process::Command::new(&tools.ffmpeg);
+    let mut cmd = crate::ffmpeg::command(&tools.ffmpeg);
     cmd.args(["-hide_banner", "-nostdin", "-i"]).arg(input);
     cmd.args(["-vn", "-sn", "-dn", "-af", &format!("silencedetect=noise={threshold_db}dB:d={min_len}"), "-f", "null", "-"]);
     let mut child = cmd.stdout(Stdio::null()).stderr(Stdio::piped()).spawn()?;
@@ -379,7 +379,7 @@ pub fn frame_jpeg(tools: &Tools, input: &Path, t: f64, width: u32, cube: Option<
 
 /// ffmpeg 7.1+ reads option values from files with `-/option`; older ones use `-filter_complex_script`.
 pub fn script_flag_new(tools: &Tools) -> bool {
-    let out = std::process::Command::new(&tools.ffmpeg).arg("-version").output();
+    let out = crate::ffmpeg::command(&tools.ffmpeg).arg("-version").output();
     let v = out.map(|o| String::from_utf8_lossy(&o.stdout).into_owned()).unwrap_or_default();
     // "ffmpeg version 7.1.1 ..." / "ffmpeg version N-118000-g..." (git builds are new)
     let ver = v.split_whitespace().nth(2).unwrap_or("");

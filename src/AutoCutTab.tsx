@@ -2,14 +2,14 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as pickPath, save } from "@tauri-apps/plugin-dialog";
-import { FitFrame } from "./preview";
+import { FitFrame, PreviewNote, empty, give, playUrl, struggles, to, useLight, wantLight, watchPlay } from "./preview";
 import { CapStyle, DesignGroup, EngineGroup } from "./CaptionPanel";
 import { CaptionOverlay } from "./CaptionOverlay";
 import { PlaceLayer } from "./Place";
 import { TRow, TSel, Timeline } from "./Timeline";
 import { CaptionTools, useCaptions } from "./useCaptions";
 import { Cue, Word } from "./captionEdit";
-import { put } from "./keep";
+import { missingFiles, saveNow, saved, useKept } from "./work";
 import { Lower, LowerList, LowerView, plainLower } from "./Lowers";
 
 type MediaInfo = { path: string; duration: number; has_video: boolean; has_audio: boolean };
@@ -22,7 +22,8 @@ type Look = { id: string; name: string; description: string };
 /** What the Timeline is working on; `words` when it comes with captions already made. */
 export type Opened = { scene: Scene; name: string; dir: string; words?: Word[] };
 type Snap = { plan: Plan; words: Word[] | undefined; lowers: Lower[] };
-type Kept = { open: Opened; plan: Plan | null; words?: Word[]; lowers: Lower[]; picked: number[]; at: number };
+type Kept = { open: Opened; plan: Plan | null; words?: Word[]; lowers: Lower[]; picked: number[]; o?: Partial<typeof FRESH>; T?: number };
+const FRESH = { pace: "normal", remove_bad: true, silence: true, main: -1, tall: false, grade: false, look: "natural", strength: 1, vibrance: 15, voice: true, wide: true, alsoTall: false };
 
 const baseName = (p: string) => p.split(/[\\/]/).pop() ?? p;
 const dirName = (p: string) => p.slice(0, Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")));
@@ -38,11 +39,23 @@ const LONG = 45 * 60;
 const KEEP = "joshgrade-timeline";
 const EPS = 1e-3;
 const kept = (): Kept | null => {
+  const k = saved<Kept>("timeline");
+  if (k) return k;
   try {
-    return JSON.parse(localStorage.getItem(KEEP) ?? "null");
+    return JSON.parse(localStorage.getItem(KEEP) ?? "null"); // where 0.5.0 kept it
   } catch {
     return null;
   }
+};
+/** What was open last time comes back by itself, unless it was closed on purpose. */
+const begun = { read: false, k: null as Kept | null };
+export const lastOpen = (): Opened | null => {
+  if (!begun.read) {
+    begun.read = true;
+    const k = kept();
+    begun.k = k?.open?.scene && saved<{ cutOpen?: boolean }>("video")?.cutOpen !== false ? k : null;
+  }
+  return begun.k?.open ?? null;
 };
 
 const at = (s: Source, t: number) => Math.max(0, (t - s.start) * s.rate);
@@ -123,7 +136,7 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
   const [levels, setLevels] = useState<[number, number[]][]>([]);
   const [hearing, setHearing] = useState(false);
   const [picked, setPicked] = useState<number[]>([]);
-  const [o, setO] = useState({ pace: "normal", remove_bad: true, silence: true, main: -1, tall: false, grade: true, look: "natural", strength: 1, vibrance: 15, voice: true, wide: true, alsoTall: false });
+  const [o, setO] = useState(FRESH);
   const set = <K extends keyof typeof o>(k: K, v: (typeof o)[K]) => setO((p) => ({ ...p, [k]: v }));
   const [lowers, setLowers] = useState<Lower[]>([]);
   const [looks, setLooks] = useState<Look[]>([]);
@@ -198,10 +211,14 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
   };
 
   const plain = !!scene && scene.cameras.length === 1; // one camera: usable before any cutting
-  const resume = useRef<Kept | null>(null);
+  const resume = useRef<Kept | null>(begun.k);
+  const began = useRef<Scene | undefined>(undefined);
   useEffect(() => {
-    const k = resume.current;
+    if (began.current === scene) return;
+    began.current = scene;
+    const k = resume.current?.open.scene === scene ? resume.current : null;
     resume.current = null;
+    setO((p) => (k ? { ...FRESH, ...k.o } : { ...p, grade: false }));
     setPast([]);
     setPick(null);
     setGone(null);
@@ -222,20 +239,16 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
     const parts = k?.picked ?? (!plain && len > LONG && start.length ? start : use);
     setPicked(parts);
     if (!k && plain) setPlan({ main: 0, removed: [], cuts: parts.map((i) => ({ start: scene.sections[i][0], end: scene.sections[i][1], camera: 0 })) });
-    const t = k?.plan?.cuts[0]?.start ?? scene.sections[parts[0]]?.[0] ?? 0;
+    const t = k?.T ?? k?.plan?.cuts[0]?.start ?? scene.sections[parts[0]]?.[0] ?? 0;
     live.current.T = t;
     setT(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scene]);
-  // the work is remembered, so closing the app loses nothing
   useEffect(() => {
-    if (!open || !plan) return;
-    const t = setTimeout(() => {
-      const v: Kept = { open: { ...open, words: undefined }, plan, words, lowers, picked, at: Date.now() };
-      put(KEEP, JSON.stringify(v, (_, x) => (typeof x === "number" ? Math.round(x * 1e4) / 1e4 : x)));
-    }, 900);
-    return () => clearTimeout(t);
-  }, [open, plan, words, lowers, picked]);
+    const k = begun.k;
+    if (k) missingFiles(k.open.scene.sources.map((s) => s.path)).then((m) => m.length && toast(`${baseName(m[0])}${m.length > 1 ? ` and ${m.length - 1} more` : ""} can't be reached. Plug in the drive and open the Timeline again. Your work is kept.`));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   // ---------- making the cut
   const make = async () => {
@@ -252,6 +265,7 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
         setPlan(p);
         setSel(null);
         setGone(null);
+        live.current.T = p.cuts[0].start;
         setT(p.cuts[0].start);
       }
     } catch (e) {
@@ -396,130 +410,217 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
   // ---------- playing: the sound leads, two players take turns with the picture
   const vids = [useRef<HTMLVideoElement>(null), useRef<HTMLVideoElement>(null)];
   const snd = useRef<HTMLAudioElement>(null);
-  const live = useRef({ on: 0, T: 0, last: 0, light: {} as Record<string, string>, asked: new Set<string>() });
+  const live = useRef({ on: 0, T: 0, last: 0, hop: 0, held: 0, ask: 0 });
   const shownT = useRef(0);
   const [front, setFront] = useState(0);
-  const urlOf = (p: string) => convertFileSrc(live.current.light[p] ?? p);
-  const lighten = (p: string | undefined) => {
-    // the built-in player can't show this file: make a light copy once
-    if (!p || live.current.asked.has(p)) return;
-    live.current.asked.add(p);
-    toast(`Making a light copy of ${baseName(p)} so it can play here.`);
-    invoke<{ src: string }>("preview_source", { path: p }).then((s) => { if (s?.src && s.src !== p) live.current.light[p] = s.src; }).catch(() => {});
+  // the work is kept by itself, so nothing is lost by moving away or closing the app
+  useKept("timeline", open && began.current === scene ? { open: { ...open, words: undefined }, plan, words, lowers, picked, o, T: live.current.T, at: Date.now() } : null, [plan, words, lowers, picked, o, playing]);
+  const close = async () => {
+    setPlaying(false);
+    await saveNow();
+    setOpen(null);
   };
   const load = (v: HTMLVideoElement | HTMLAudioElement, p: string, time: number) => {
-    const u = urlOf(p);
+    const u = playUrl(p);
     if (v.dataset.url !== u) {
       v.dataset.url = u;
       v.dataset.path = p;
-      v.src = u;
-      v.currentTime = time;
-    } else if (Math.abs(v.currentTime - time) > 0.09 && !v.seeking) v.currentTime = time;
+      give(v, u, time);
+    } else if (Math.abs(v.currentTime - time) > 0.04) to(v, time);
   };
-  const show = (t: number, run: boolean) => {
+  /** The picture's own file is also where the sound comes from: one player does both, so nothing can drift. */
+  const ownSound = (s: Source, t: number) => soundOf(scene!, main, t) === s;
+  const cutAt = (t: number) => cuts.findIndex((c) => t >= c.start - 1e-6 && t < c.end - 1e-6);
+  /** Put the right picture up for this moment. `jump` = something was taken out just before it. */
+  const show = (t: number, run: boolean, jump = false) => {
     if (!scene) return;
-    const i = cuts.findIndex((c) => t >= c.start - 1e-6 && t < c.end - 1e-6);
+    const i = cutAt(t);
     const c = cuts[i];
-    const s = c ? shotOf(scene, c.camera, t) : scene.sources.find((x) => x.camera !== null && t >= x.from && t < x.to);
+    const s = c ? shotOf(scene, c.camera, t + 0.001) : scene.sources.find((x) => x.camera !== null && t >= x.from && t < x.to);
     if (!s) return;
     const L = live.current;
     const [a, b] = [vids[L.on].current, vids[1 - L.on].current];
     if (!a || !b) return;
     const want = at(s, t);
-    const have = a.dataset.path === s.path && a.dataset.url === urlOf(s.path) && Math.abs(a.currentTime - want) < 0.6;
-    if (have) {
-      if (!run) load(a, s.path, want);
-      // let small differences be: seeking while playing is what makes a player stutter
-      else if (Math.abs(a.currentTime - want) > 0.2 && !a.seeking) a.currentTime = want + 0.05;
-      if (run && a.paused) a.play().catch(() => {});
-      if (!run && !a.paused) a.pause();
-      // get the next shot ready behind it
+    const swap = () => {
+      a.pause();
+      a.playbackRate = 1;
+      L.on = 1 - L.on;
+      setFront(L.on);
+    };
+    if (!run) {
+      a.pause();
+      b.pause();
+      const v = a.dataset.url === playUrl(s.path) || !a.dataset.url ? a : b;
+      v.playbackRate = 1;
+      load(v, s.path, want);
+      const mine = ++L.ask;
+      if (v === a) return;
+      // keep the old picture until the new one is there, instead of a black flash
+      if (v.readyState >= 2 || !a.dataset.url) swap();
+      else v.addEventListener("loadeddata", () => L.ask === mine && swap(), { once: true });
+      return;
+    }
+    L.ask++;
+    const own = ownSound(s, t);
+    const off = want - a.currentTime;
+    if (a.dataset.path === s.path && (!jump || Math.abs(off) < 0.04)) {
+      a.muted = !own;
+      if (a.paused && !a.ended) a.play().catch(() => {});
+      if (!own && !a.seeking) {
+        // Small differences are closed by running a touch faster or slower: seeking while
+        // playing is what makes a picture stutter.
+        const now = performance.now();
+        if (Math.abs(off) > 0.8) {
+          if (now - L.hop > 2000) {
+            L.hop = now;
+            a.playbackRate = 1;
+            a.currentTime = want + 0.15;
+          }
+        } else {
+          const rate = Math.abs(off) > 0.06 ? 1 + Math.max(-0.12, Math.min(0.12, off * 0.6)) : Math.abs(off) < 0.025 ? 1 : a.playbackRate;
+          if (Math.abs(rate - a.playbackRate) > 0.02 || (rate === 1 && a.playbackRate !== 1)) a.playbackRate = rate;
+        }
+      }
+      // have the next picture ready behind it, but only just before it is needed
       const n = cuts[i + 1];
-      const ns = n && shotOf(scene, n.camera, n.start + 0.02);
-      if (run && ns) {
+      const ns = n && c.end - t < 4 ? shotOf(scene, n.camera, n.start + 0.02) : undefined;
+      if (ns && !b.seeking && !(ns === s && n.start - c.end < EPS)) {
         if (!b.paused) b.pause();
         load(b, ns.path, at(ns, n.start));
       }
-    } else {
-      const ready = b.dataset.path === s.path && Math.abs(b.currentTime - want) < 0.6 && b.readyState >= 2;
-      load(b, s.path, ready && run ? b.currentTime : want);
-      if (run) b.play().catch(() => {});
-      if (ready || !a.dataset.path || !run) {
-        a.pause();
-        L.on = 1 - L.on;
-        setFront(L.on);
-      }
+      return;
     }
+    // another picture is needed: the player behind takes over as soon as it has it
+    const there = b.dataset.path === s.path && Math.abs(b.currentTime - want) < (own ? 0.08 : 0.5);
+    if (there && b.readyState >= 2 && !b.seeking) {
+      b.muted = !own;
+      b.play().catch(() => {});
+      swap();
+      L.hop = performance.now();
+    } else if (jump && a.dataset.path === s.path) a.currentTime = want;
+    else if (!there && !(b.dataset.path === s.path && b.seeking)) load(b, s.path, own ? want : want + 0.1);
   };
   const seek = (t: number) => {
     live.current.T = t;
     setT(t);
     setDraft(null);
-    show(t, playing);
-    if (snd.current && scene) {
-      const s = soundOf(scene, main, t + 0.001);
-      if (s) load(snd.current, s.path, at(s, t));
-    }
+    show(t, false);
+    if (playing) setTurn((n) => n + 1); // carry on from there
   };
+  const [turn, setTurn] = useState(0);
   useEffect(() => {
+    const L = live.current;
     if (!playing || !visible || !scene || !cuts.length) {
       vids.forEach((v) => v.current?.pause());
       snd.current?.pause();
-      if (scene && visible) show(T, false);
+      if (scene && visible) {
+        if (Math.abs(T - L.T) > 1e-6) setT(L.T);
+        show(L.T, false);
+      }
       return;
     }
     let raf = 0;
-    const L = live.current;
-    L.T = cuts.some((c) => T < c.end - 0.05) ? T : cuts[0].start;
+    if (!cuts.some((c) => L.T < c.end - 0.05)) L.T = cuts[0].start;
     L.last = performance.now();
+    L.held = 0;
+    let first = true;
     const tick = (now: number) => {
-      const a = snd.current;
       const dt = Math.min(0.2, (now - L.last) / 1000);
       L.last = now;
-      let t = L.T + dt;
-      const s = soundOf(scene, main, t);
-      const inShot = cuts.find((c) => t >= c.start - 1e-6 && t < c.end - 1e-6);
-      if (!inShot) {
-        const n = cuts.find((c) => c.start > t - 0.02);
+      let t = L.T;
+      let i = cutAt(t);
+      let jump = false;
+      if (i >= 0) {
+        const c = cuts[i];
+        const s = shotOf(scene, c.camera, t + 0.001);
+        const own = !!s && ownSound(s, t);
+        const src = own ? s : soundOf(scene, main, t + 0.001);
+        const el = own ? vids[L.on].current : snd.current;
+        if (own) snd.current?.pause();
+        let ended = false;
+        if (src && el) {
+          // what is heard is the clock; if it isn't there yet, everything waits for it
+          let ok = el.dataset.path === src.path;
+          if (!own) {
+            if (!ok || first) load(el, src.path, at(src, t));
+            ok = true;
+            if (el.paused && !el.ended) el.play().catch(() => {});
+          }
+          if (ok && el.ended) ended = true;
+          else if (ok && !el.paused && !el.seeking && el.readyState >= 2) {
+            const heard = src.start + el.currentTime / src.rate;
+            if (Math.abs(heard - t) < 0.7) t = Math.max(t, heard);
+            else el.currentTime = at(src, t);
+            L.held = 0;
+          } else if ((L.held += dt) > 4) t += dt; // this file won't play: don't stand still for ever
+        } else {
+          if (!own) snd.current?.pause();
+          t += dt;
+        }
+        if (ended) t = Math.max(t, Math.min(c.end, src!.to));
+        if (t >= c.end - 1e-3 && !(cuts[i + 1] && cuts[i + 1].start - c.end < EPS)) i = -1;
+        else if (t >= c.end - 1e-3) {
+          // straight on into the next shot
+          t = Math.max(t, cuts[i + 1].start);
+          const ns = shotOf(scene, cuts[i + 1].camera, t + 0.001);
+          jump = !!ns && ns !== s && ownSound(ns, t);
+        }
+      }
+      if (i < 0) {
+        const n = cuts.find((c) => c.start > t - 0.02 && c.end > t + 0.02);
         if (!n) {
+          L.T = Math.min(t, cuts[cuts.length - 1].end - 0.03);
           setPlaying(false);
           return;
         }
         t = n.start;
-        const ns = soundOf(scene, main, t + 0.001);
-        if (a && ns) {
-          load(a, ns.path, at(ns, t));
-          a.play().catch(() => {});
-        }
-      } else if (a && s) {
-        if (a.dataset.path !== s.path) {
-          load(a, s.path, at(s, t));
-          a.play().catch(() => {});
-        } else if (!a.paused && !a.seeking && a.readyState >= 2) {
-          const heard = s.start + a.currentTime / s.rate;
-          if (Math.abs(heard - t) < 0.5) t = Math.max(L.T, heard);
-          else a.currentTime = at(s, t);
-        } else if (a.paused) a.play().catch(() => {});
-      } else a?.pause();
+        jump = true;
+        const ns = shotOf(scene, n.camera, t + 0.001);
+        const src = soundOf(scene, main, t + 0.001);
+        if (snd.current && src && src !== ns) load(snd.current, src.path, at(src, t));
+      }
       L.T = t;
       // the timeline and captions read the clock themselves; the rest needs it now and then
       const u = outOf(t);
       const name = state.current.lowers.some((l) => { const x = u - outOf(l.at); return x > -0.1 && x < l.len + 0.1; });
-      if (name || t < shownT.current || t - shownT.current > 0.2 || cuts.findIndex((c) => t < c.end) !== cuts.findIndex((c) => shownT.current < c.end)) {
+      if (t < shownT.current || t - shownT.current > (name ? 0.03 : 0.25) || cutAt(t) !== cutAt(shownT.current)) {
         shownT.current = t;
         setT(t);
       }
-      show(t, true);
+      show(t, true, jump || first);
+      first = false;
       raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [playing, visible, scene, plan]);
+  }, [playing, visible, scene, plan, turn]);
+  // out of sight: hold no video in memory
   useEffect(() => {
-    if (!playing && visible) show(T, false);
+    if (visible) return;
+    setPlaying(false);
+    setDraft(null);
+    for (const r of [...vids, snd]) if (r.current) {
+      empty(r.current);
+      delete r.current.dataset.url;
+      delete r.current.dataset.path;
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [plan, scene, visible]);
+  }, [visible, scene]);
+  useEffect(() => watchPlay(() => (visible ? vids[live.current.on].current : null)), [visible]);
+  // light copies for what is on screen and the shots after it
+  const soonPaths = useMemo(() => {
+    if (!scene || !visible) return [];
+    const k = Math.max(0, cur);
+    return [...new Set(cuts.slice(k, k + 4).map((c) => shotOf(scene, c.camera, c.start + 0.02)?.path).filter((x): x is string => !!x))];
+  }, [scene, visible, cur, cuts]);
+  useEffect(() => wantLight("timeline", soonPaths), [soonPaths.join("|")]);
+  const light = useLight(soonPaths);
+  useEffect(() => {
+    if (!playing && visible) show(live.current.T, false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [light.url]);
 
   // ---------- colour on the paused picture
   const grade = o.grade ? { auto: true, look: o.look, strength: o.strength, adjust: { vibrance: o.vibrance }, process: 2 } : null;
@@ -741,7 +842,7 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
                 <>
                   <p>Cut, captions, names, colour and sound on one timeline. Auto cut takes out what you would not use (covered lens, lost focus, bumps, empty shots, long silences) and switches between synced cameras. Everything it takes out can be put back.</p>
                   <div className="empty-actions">
-                    {last && <button className="primary" onClick={() => { resume.current = last; setOpen(last.open); }}>Continue “{last.open.name}”</button>}
+                    {last && <button className="primary" onClick={() => { resume.current = last; began.current = undefined; setOpen(last.open); }}>Continue “{last.open.name}”</button>}
                     <button className={last ? "" : "primary"} onClick={chooseVideos}>Open a video…</button>
                     <button onClick={chooseXml}>Open a synced timeline (XML)…</button>
                     <button onClick={synced ?? toSync}>{synced ? "Use the clips from Sync" : "Sync clips first"}</button>
@@ -781,7 +882,7 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
       <aside className="strip media-lists ac-parts" aria-label="Parts of the shoot">
         <section>
           <h2>{open!.name}</h2>
-          <button className="link" onClick={() => setOpen(null)}>Open another…</button>
+          <button className="link" onClick={close}>Open another…</button>
           <ul className="media-list">{scene.sections.map((_, i) => i).filter((i) => !scene.extra[i]).map(row)}</ul>
           {extras > 0 && (
             <details>
@@ -799,7 +900,7 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
             {(fw, fh) => (
               <>
                 {[0, 1].map((k) => (
-                  <video key={k} ref={vids[k]} muted playsInline preload="auto" className={front === k ? "front" : ""} style={{ objectPosition: `${(cuts[cur]?.focus ?? 0.5) * 100}% 50%` }} onClick={() => plan && setPlaying((p) => !p)} onError={(e) => lighten(e.currentTarget.dataset.path)} />
+                  <video key={k} ref={vids[k]} playsInline preload="auto" className={front === k ? "front" : ""} style={{ objectPosition: `${(cuts[cur]?.focus ?? 0.5) * 100}% 50%` }} onClick={() => plan && setPlaying((p) => !p)} onError={(e) => e.currentTarget.dataset.path && struggles(e.currentTarget.dataset.path)} />
                 ))}
                 <audio ref={snd} preload="auto" />
                 {frame && !playing && <img className="ac-graded" src={frame} alt="" style={{ objectPosition: `${(cuts[cur]?.focus ?? 0.5) * 100}% 50%` }} />}
@@ -824,11 +925,12 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
           {plan && (
             <div className="etl-tools">
               <button className="primary" onClick={() => { setDraft(null); setPlaying((p) => !p); }}>{playing ? "Pause" : "Play"}</button>
-              <button disabled={busy} onClick={preview} title="A quick small render from here, exactly as the export will look and sound">Preview a minute with colour and sound</button>
+              <button disabled={busy} onClick={preview} title="A quick small render from here, exactly as the export will look and sound">Preview a minute as it will export</button>
               {draft && <button onClick={() => setDraft(null)}>Back to editing</button>}
               <span className="muted small">{fmt(outOf(T))} of {fmt(total)}</span>
             </div>
           )}
+          {plan && !draft && <PreviewNote p={light} />}
         </div>
 
         {plan ? (
@@ -948,13 +1050,19 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
 
         <div className="group">
           <h2>Colour</h2>
-          <label className="check"><input type="checkbox" checked={o.grade} onChange={(e) => set("grade", e.target.checked)} /> Correct and match the cameras</label>
+          {!o.grade && (
+            <>
+              <button className="wide" onClick={() => set("grade", true)}>Auto colour</button>
+              <p className="save-hint">Off until you press it: the preview and the export keep the colours of the original.{scene.cameras.length > 1 ? " It corrects each clip and matches the cameras." : ""}</p>
+            </>
+          )}
           {o.grade && (
             <>
               <div className="look-chips">{looks.map((l) => <button key={l.id} className={l.id === o.look ? "on" : ""} title={l.description} onClick={() => set("look", l.id)}>{l.name}</button>)}</div>
               <label className="field"><span>Strength: {Math.round(o.strength * 100)}%</span><input type="range" min={0} max={2} step={0.05} value={o.strength} onChange={(e) => set("strength", +e.target.value)} onDoubleClick={() => set("strength", 1)} /></label>
               <label className="field"><span>Vibrance: {o.vibrance > 0 ? "+" : ""}{o.vibrance}</span><input type="range" min={-50} max={60} value={o.vibrance} onChange={(e) => set("vibrance", +e.target.value)} onDoubleClick={() => set("vibrance", 15)} /></label>
               <p className="save-hint">The other cameras are matched to the main one by a face both can see. You see the colour when the video is paused, in the minute preview, and in the export.</p>
+              <button className="link" onClick={() => set("grade", false)}>Turn auto colour off</button>
             </>
           )}
         </div>

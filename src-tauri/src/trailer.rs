@@ -52,14 +52,15 @@ struct ProxyProgress {
 /// The file to play for a video: itself, or a light copy when it is too heavy to play smoothly.
 /// Making the copy reports "proxy-progress"; the original can be shown meanwhile.
 #[tauri::command]
-pub async fn preview_source(app: AppHandle, state: TSt<'_>, path: String) -> Result<PreviewSource, String> {
+pub async fn preview_source(app: AppHandle, state: TSt<'_>, path: String, force: Option<bool>) -> Result<PreviewSource, String> {
     let dir = cache(&app, "preview")?;
     let st = Arc::clone(&state);
     blocking(move || {
         let t = tools()?;
         let src = Path::new(&path);
         let info = media_core::ffmpeg::probe(&t, src).map_err(|e| e.to_string())?;
-        let Some(reason) = proxy::needs_proxy(&info) else { return Ok(PreviewSource { src: path.clone(), reason: None }) };
+        let force = force.unwrap_or(false);
+        let Some(reason) = proxy::needs_proxy(&info).or_else(|| (force && info.has_video).then(|| proxy::STRUGGLES.to_string())) else { return Ok(PreviewSource { src: path.clone(), reason: None }) };
         let emit = |progress: f32| {
             let _ = app.emit("proxy-progress", ProxyProgress { path: path.clone(), progress, reason: reason.clone() });
         };
@@ -67,7 +68,7 @@ pub async fn preview_source(app: AppHandle, state: TSt<'_>, path: String) -> Res
         let _one = st.making.lock().unwrap_or_else(|e| e.into_inner());
         proxy::clean_cache(&dir, 30);
         let mut last = 0.0f32;
-        let (p, _) = proxy::ensure_proxy(&t, src, &dir, &AtomicBool::new(false), &mut |v| {
+        let (p, _) = proxy::ensure_proxy(&t, src, &dir, force, &AtomicBool::new(false), &mut |v| {
             if v - last > 0.005 || v >= 1.0 {
                 last = v;
                 emit(v);

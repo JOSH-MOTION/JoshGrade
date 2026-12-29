@@ -27,7 +27,7 @@ fn main() {
         println!("{:?}", media_core::captions::burn_template(&t, Path::new(&a[2]), &cues, &style, Some(Path::new(&a[5])), Path::new(&a[6])));
     } else if a[1] == "proxy" {
         // proxy VIDEO CACHE_DIR
-        println!("{:?}", media_core::proxy::ensure_proxy(&t, Path::new(&a[2]), Path::new(&a[3]), &Default::default(), &mut |_| {}));
+        println!("{:?}", media_core::proxy::ensure_proxy(&t, Path::new(&a[2]), Path::new(&a[3]), false, &Default::default(), &mut |_| {}));
     } else if a[1] == "transcribe" {
         // transcribe MODEL.bin FILE LANGUAGE
         let ctx = media_core::captions::load_model(Path::new(&a[2])).unwrap();

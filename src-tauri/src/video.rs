@@ -16,6 +16,8 @@ pub struct VideoState {
     cancel: Arc<AtomicBool>,
     /// Loaded caption engine (model id, context) — kept so a second video starts instantly.
     whisper: Mutex<Option<(String, Arc<whisper_rs::WhisperContext>)>>,
+    /// Counts uses, so the engine is only let go when nothing has used it for a while.
+    used: std::sync::atomic::AtomicU64,
 }
 
 pub type VSt<'a> = State<'a, Arc<VideoState>>;
@@ -213,12 +215,32 @@ pub async fn caption_download(app: AppHandle, state: VSt<'_>, id: String) -> Res
     .await
 }
 
-/// The caption engine, loaded once and kept.
+/// The engine takes 0.3 to 1.5 GB. Let it go two minutes after the last video was listened to.
+fn rest_engine(st: &Arc<VideoState>) {
+    let n = st.used.fetch_add(1, Ordering::Relaxed) + 1;
+    let st = Arc::clone(st);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(120));
+        if st.used.load(Ordering::Relaxed) == n {
+            *st.whisper.lock().unwrap() = None;
+        }
+    });
+}
+
+struct Rest(Arc<VideoState>);
+impl Drop for Rest {
+    fn drop(&mut self) {
+        rest_engine(&self.0);
+    }
+}
+
+/// The caption engine, loaded once and kept while it is being used.
 fn engine(app: &AppHandle, st: &VideoState, dir: &Path, model: &str) -> Result<Arc<whisper_rs::WhisperContext>, String> {
     let mp = captions::model_path(dir, model).ok_or("unknown caption engine")?;
     if !mp.exists() {
         return Err("Download the caption engine first.".into());
     }
+    st.used.fetch_add(1, Ordering::Relaxed);
     let mut w = st.whisper.lock().unwrap();
     if let Some((id, c)) = &*w {
         if id == model {
@@ -263,6 +285,7 @@ pub async fn cut_transcribe(app: AppHandle, state: VSt<'_>, scene: media_core::m
     let dir = models_dir(&app)?;
     blocking(move || {
         let t = tools()?;
+        let _rest = Rest(Arc::clone(&st));
         let ctx = engine(&app, &st, &dir, &model)?;
         let total: f64 = parts.iter().map(|p| p.1 - p.0).sum::<f64>().max(0.1);
         let (mut done, mut all, mut lang) = (0.0, Transcript { language: language.clone(), duration: total, words: vec![] }, language);
@@ -300,6 +323,7 @@ pub async fn caption_transcribe(app: AppHandle, state: VSt<'_>, path: String, mo
     let dir = models_dir(&app)?;
     blocking(move || {
         let t = tools()?;
+        let _rest = Rest(Arc::clone(&st));
         let ctx = engine(&app, &st, &dir, &model)?;
         captions::transcribe(&t, &ctx, Path::new(&path), None, &TranscribeOptions { language, translate }, &cancel, &mut |p| {
             let _ = app.emit("caption-progress", p);

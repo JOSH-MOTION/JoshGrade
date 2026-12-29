@@ -113,7 +113,7 @@ with sync_playwright() as p:
     # captions tab and edit tab still work
     pg.get_by_role("tab", name="Edit").click(); pg.get_by_role("button", name="Add videos").locator("visible=true").first.click(); time.sleep(.8); ok("edit tab plays", pg.locator(".edit-player video").count() == 1 and "light copy" in pg.locator(".edit-timeline").inner_text())
     pg.get_by_role("tab", name="Auto captions").click(); pg.locator(".video-app .title-actions button").click(); time.sleep(1); pg.screenshot(path=V+"/ui5.png"); pg.get_by_role("button", name="Generate captions").or_(pg.get_by_role("button", name="Generate again")).click(); time.sleep(1.2)
-    pg.locator(".tpl-tile", has_text="Echo").click(); time.sleep(.5); pg.locator(".cue-time").nth(2).click(); pg.wait_for_function("document.querySelectorAll('.cap-frame .kinetic text').length>=2", timeout=9000); ok("big words in Auto captions", True); time.sleep(.8)
+    pg.locator(".tpl-tile:visible", has_text="Echo").click(); time.sleep(.5); pg.locator(".cue-time").nth(2).click(); pg.wait_for_function("document.querySelectorAll('.cap-frame .kinetic text').length>=2", timeout=9000); ok("big words in Auto captions", True); time.sleep(.8)
     pg.screenshot(path=V + "/ui4.png")
     pg.get_by_role("tab", name="Trailer").click(); time.sleep(.8); ok("trailer still there after other tabs", pg.locator(".tr-line").count() == n + 1)
     # drag the words to a new spot: the export burns them exactly there
