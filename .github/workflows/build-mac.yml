@@ -17,6 +17,14 @@ concurrency:
 jobs:
   build:
     runs-on: macos-latest
+    env:
+      # The caption engine asks for a version of Apple's maths library that only exists from macOS 13.3;
+      # on an older Mac the app then crashes when captions are made. This takes the older version of the
+      # same function, which every macOS has.
+      CFLAGS_x86_64_apple_darwin: "-UACCELERATE_NEW_LAPACK -UACCELERATE_LAPACK_ILP64"
+      CFLAGS_aarch64_apple_darwin: "-UACCELERATE_NEW_LAPACK -UACCELERATE_LAPACK_ILP64"
+      CXXFLAGS_x86_64_apple_darwin: "-UACCELERATE_NEW_LAPACK -UACCELERATE_LAPACK_ILP64"
+      CXXFLAGS_aarch64_apple_darwin: "-UACCELERATE_NEW_LAPACK -UACCELERATE_LAPACK_ILP64"
     steps:
       - uses: actions/checkout@v5
 
@@ -31,6 +39,8 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin
 
       - uses: swatinem/rust-cache@v2
+        with:
+          prefix-key: v1-old-macos
 
       - name: Get ffmpeg + ffprobe (bundled inside the app, for the video tools)
         run: |
@@ -49,20 +59,26 @@ jobs:
       - name: Install JavaScript dependencies
         run: npm ci
 
-      - name: Build app and publish release
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          tagName: v__VERSION__-build${{ github.run_number }}
-          releaseName: JoshGrade v__VERSION__ (build ${{ github.run_number }})
-          releaseBody: |
-            Download **JoshGrade_*_universal.dmg** below, open it and drag JoshGrade into Applications.
+      - name: Build app
+        run: npx tauri build --target universal-apple-darwin
 
-            First launch: macOS will say it can't verify the developer. Open **System Settings › Privacy & Security**, scroll down and click **Open Anyway**. You only do this once.
-          releaseDraft: false
-          prerelease: false
-          args: --target universal-apple-darwin
+      - name: Check it runs on older Macs
+        run: tools/check-mac-app.sh target/universal-apple-darwin/release/bundle/macos/JoshGrade.app/Contents/MacOS/joshgrade
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          v=$(node -p "require('./src-tauri/tauri.conf.json').version")
+          cat > "$RUNNER_TEMP/notes.md" <<'EOF'
+          Download **JoshGrade_*_universal.dmg** below, open it and drag JoshGrade into Applications.
+
+          First launch: macOS will say it can't verify the developer. Open **System Settings › Privacy & Security**, scroll down and click **Open Anyway**. You only do this once.
+          EOF
+          cd target/universal-apple-darwin/release/bundle
+          tar -czf JoshGrade_universal.app.tar.gz -C macos JoshGrade.app
+          gh release create "v$v-build${{ github.run_number }}" dmg/*.dmg JoshGrade_universal.app.tar.gz \
+            --target "$GITHUB_SHA" --title "JoshGrade v$v (build ${{ github.run_number }})" --notes-file "$RUNNER_TEMP/notes.md"
 
       - name: Keep a copy as a build artifact
         uses: actions/upload-artifact@v6

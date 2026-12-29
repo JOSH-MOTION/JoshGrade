@@ -123,6 +123,10 @@ npm ci --no-audit --no-fund
 # Build the caption engine for a common processor baseline (not just this Mac's chip),
 # so the .dmg also runs on friends' Macs.
 export GGML_NATIVE=OFF
+# ...and for older macOS versions too: the newer maths function only exists from macOS 13.3.
+for n in CFLAGS_x86_64_apple_darwin CFLAGS_aarch64_apple_darwin CXXFLAGS_x86_64_apple_darwin CXXFLAGS_aarch64_apple_darwin; do
+  export $n="-UACCELERATE_NEW_LAPACK -UACCELERATE_LAPACK_ILP64"
+done
 if [ "$(uname -m)" = "x86_64" ]; then
   export GGML_AVX=ON GGML_AVX2=ON GGML_FMA=ON GGML_F16C=ON
 fi

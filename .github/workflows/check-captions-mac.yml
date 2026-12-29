@@ -1,0 +1,44 @@
+name: Check captions on an Intel Mac
+
+# Makes real captions on an Intel Mac, with the caption engine built as in the app.
+on:
+  push:
+    branches: [main]
+    paths: ["Cargo.lock", "crates/media-core/src/captions.rs", ".github/workflows/check-captions-mac.yml"]
+  workflow_dispatch:
+
+jobs:
+  captions:
+    runs-on: macos-15-intel
+    env:
+      # The caption engine asks for a version of Apple's maths library that only exists from macOS 13.3;
+      # on an older Mac the app then crashes when captions are made. This takes the older version of the
+      # same function, which every macOS has.
+      CFLAGS_x86_64_apple_darwin: "-UACCELERATE_NEW_LAPACK -UACCELERATE_LAPACK_ILP64"
+      CFLAGS_aarch64_apple_darwin: "-UACCELERATE_NEW_LAPACK -UACCELERATE_LAPACK_ILP64"
+      CXXFLAGS_x86_64_apple_darwin: "-UACCELERATE_NEW_LAPACK -UACCELERATE_LAPACK_ILP64"
+      CXXFLAGS_aarch64_apple_darwin: "-UACCELERATE_NEW_LAPACK -UACCELERATE_LAPACK_ILP64"
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      GGML_NATIVE: "OFF"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - name: Get ffmpeg
+        run: |
+          mkdir -p "$HOME/ff" && cd "$HOME/ff"
+          for t in ffmpeg ffprobe; do curl -fsSL --retry 5 -o $t https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/$t-darwin-x64; done
+          chmod +x ffmpeg ffprobe; echo "$HOME/ff" >> "$GITHUB_PATH"
+      - run: cargo build --release -p media-core --bin joshgrade-media
+      - name: The old function, not the new one
+        run: |
+          nm -m -u target/release/joshgrade-media | grep -i sgemm
+          if nm -u target/release/joshgrade-media | grep NEWLAPACK; then exit 1; fi
+      - name: Make captions
+        run: |
+          curl -fsSL --retry 5 -o base.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin
+          say -o talk.aiff "Good morning everyone. Welcome to the wedding of our dear friends. Please take your seats, the ceremony is about to begin."
+          target/release/joshgrade-media captions base.bin talk.aiff --lang en | tee out.srt
+          grep -qi "ceremony" out.srt
