@@ -3,6 +3,13 @@ import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as pickPath, save } from "@tauri-apps/plugin-dialog";
 import { FitFrame } from "./preview";
+import { CapStyle, DesignGroup, EngineGroup } from "./CaptionPanel";
+import { CaptionOverlay } from "./CaptionOverlay";
+import { PlaceLayer } from "./Place";
+import { TRow, TSel, Timeline } from "./Timeline";
+import { CaptionTools, useCaptions } from "./useCaptions";
+import { Cue, Word } from "./captionEdit";
+import { put } from "./keep";
 import { Lower, LowerList, LowerView, plainLower } from "./Lowers";
 
 type MediaInfo = { path: string; duration: number; has_video: boolean; has_audio: boolean };
@@ -12,7 +19,10 @@ type Cut = { start: number; end: number; camera: number; focus?: number | null; 
 type Removed = { start: number; end: number; why: string };
 type Plan = { cuts: Cut[]; removed: Removed[]; main: number };
 type Look = { id: string; name: string; description: string };
-type Opened = { scene: Scene; name: string; dir: string };
+/** What the Timeline is working on; `words` when it comes with captions already made. */
+export type Opened = { scene: Scene; name: string; dir: string; words?: Word[] };
+type Snap = { plan: Plan; words: Word[] | undefined; lowers: Lower[] };
+type Kept = { open: Opened; plan: Plan | null; words?: Word[]; lowers: Lower[]; picked: number[]; at: number };
 
 const baseName = (p: string) => p.split(/[\\/]/).pop() ?? p;
 const dirName = (p: string) => p.slice(0, Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")));
@@ -25,7 +35,15 @@ const fmt = (t: number) => {
 const CAMS = ["#4f86d9", "#d98a3d", "#57a773", "#a86bd1", "#c9564f", "#5bb3b8"];
 const camColor = (c: number) => CAMS[c % CAMS.length];
 const LONG = 45 * 60;
-const PAGE = 5 * 60;
+const KEEP = "joshgrade-timeline";
+const EPS = 1e-3;
+const kept = (): Kept | null => {
+  try {
+    return JSON.parse(localStorage.getItem(KEEP) ?? "null");
+  } catch {
+    return null;
+  }
+};
 
 const at = (s: Source, t: number) => Math.max(0, (t - s.start) * s.rate);
 const shotOf = (sc: Scene, cam: number, t: number) => sc.sources.find((s) => s.camera === cam && t >= s.from - 1e-6 && t < s.to - 1e-6);
@@ -35,7 +53,54 @@ const soundOf = (sc: Scene, main: number, t: number) => {
   return sc.sources.find((s) => s.camera === null && has(s)) ?? sc.sources.find((s) => s.camera === main && has(s)) ?? sc.sources.find(has);
 };
 
-export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible }: {
+/** What is taken out, after the shots changed: nothing that is shown, plus what just left. */
+function fixRemoved(removed: Removed[], before: Cut[], after: Cut[]): Removed[] {
+  const minus = (a: number, b: number, cuts: Cut[]) => {
+    const out: [number, number][] = [];
+    let t = a;
+    for (const c of cuts) {
+      if (c.end <= t || c.start >= b) continue;
+      if (c.start > t + EPS) out.push([t, c.start]);
+      t = Math.max(t, c.end);
+    }
+    if (t < b - EPS) out.push([t, b]);
+    return out;
+  };
+  const list = removed.flatMap((r) => minus(r.start, r.end, after).map(([start, end]) => ({ ...r, start, end })));
+  for (const c of before)
+    for (const [start, end] of minus(c.start, c.end, after)) {
+      const l = list.find((r) => r.why === "Taken out by you" && (Math.abs(r.end - start) < EPS || Math.abs(r.start - end) < EPS));
+      if (l) {
+        l.start = Math.min(l.start, start);
+        l.end = Math.max(l.end, end);
+      } else list.push({ start, end, why: "Taken out by you" });
+    }
+  return list.filter((r) => r.end - r.start > 0.02).sort((a, b) => a.start - b.start);
+}
+
+/** Drag the edge of a shot. Between two shots that run on, the moment of the switch moves; at a place where something was taken out, the shot gets longer or shorter. */
+function trimShot(sc: Scene, cuts: Cut[], i: number, how: "start" | "end", d: number): Cut[] {
+  const [c, n, p] = [cuts[i], cuts[i + 1], cuts[i - 1]];
+  const out = [...cuts];
+  if (how === "start") {
+    if (p && Math.abs(p.end - c.start) < EPS) return trimShot(sc, cuts, i - 1, "end", d);
+    const s = shotOf(sc, c.camera, c.start + 0.02);
+    out[i] = { ...c, start: Math.min(c.end - 0.3, Math.max(c.start + d, p?.end ?? 0, s?.from ?? c.start)) };
+    return out;
+  }
+  if (n && Math.abs(n.start - c.end) < EPS) {
+    const [a, b] = [shotOf(sc, c.camera, c.end - 0.02), shotOf(sc, n.camera, n.start + 0.02)];
+    const t = Math.min(Math.max(c.end + d, c.start + 0.3, b?.from ?? c.end), n.end - 0.3, a?.to ?? c.end);
+    out[i] = { ...c, end: t };
+    out[i + 1] = { ...n, start: t };
+    return out;
+  }
+  const s = shotOf(sc, c.camera, c.end - 0.02);
+  out[i] = { ...c, end: Math.max(c.start + 0.3, Math.min(c.end + d, n?.start ?? Infinity, s?.to ?? c.end)) };
+  return out;
+}
+
+export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap, ready, capRun }: {
   open: Opened | null;
   setOpen: (o: Opened | null) => void;
   /** Use what the Sync tab just lined up (null = nothing synced yet). */
@@ -43,18 +108,28 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible }: {
   toSync: () => void;
   toast: (text: string, reveal?: string) => void;
   visible: boolean;
+  cap: CapStyle;
+  /** The caption engine is downloaded. */
+  ready: boolean;
+  capRun: { percent: number; latest: string } | null;
 }) {
   const [step, setStep] = useState<{ step: string; p: number } | null>(null);
   const [busy, setBusy] = useState(false);
   const [need, setNeed] = useState<{ path: string; clips: number } | null>(null); // XML opened, clips not found
   const [plan, setPlan] = useState<Plan | null>(null);
-  const [past, setPast] = useState<Plan[]>([]);
+  const [past, setPast] = useState<Snap[]>([]);
+  const [words, setWords] = useState<Word[] | undefined>(); // everything heard, on the shared clock
+  const [gen, setGen] = useState(0); // counts words that didn't come from the user's own changes
+  const [levels, setLevels] = useState<[number, number[]][]>([]);
+  const [hearing, setHearing] = useState(false);
   const [picked, setPicked] = useState<number[]>([]);
   const [o, setO] = useState({ pace: "normal", remove_bad: true, silence: true, main: -1, tall: false, grade: true, look: "natural", strength: 1, vibrance: 15, voice: true, wide: true, alsoTall: false });
   const set = <K extends keyof typeof o>(k: K, v: (typeof o)[K]) => setO((p) => ({ ...p, [k]: v }));
   const [lowers, setLowers] = useState<Lower[]>([]);
   const [looks, setLooks] = useState<Look[]>([]);
-  const [sel, setSel] = useState<number | null>(null); // chosen shot
+  const [pick, setPick] = useState<TSel>(null); // what is chosen on the timeline
+  const sel = pick?.row === "picture" ? pick.id : null;
+  const setSel = (i: number | null) => setPick(i === null ? null : { row: "picture", id: i });
   const [gone, setGone] = useState<number | null>(null); // chosen removed part
   const [T, setT] = useState(0); // shared clock
   const [playing, setPlaying] = useState(false);
@@ -91,11 +166,28 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible }: {
     setBusy(false);
     setStep(null);
   }, [setOpen, toast]);
+  const openVideos = useCallback(async (paths: string[]) => {
+    try {
+      const scene = await invoke<Scene>("cut_open_videos", { paths });
+      setOpen({ scene, name: baseName(scene.sources[0].path).replace(/\.[^.]+$/, ""), dir: dirName(scene.sources[0].path) });
+    } catch (e) {
+      toast(String(e));
+    }
+  }, [setOpen, toast]);
   useEffect(() => {
-    const f = (e: Event) => openXml((e as CustomEvent<string>).detail);
-    window.addEventListener("jg-open-xml", f);
-    return () => window.removeEventListener("jg-open-xml", f);
-  }, [openXml]);
+    const f = (e: Event) => {
+      const d = (e as CustomEvent<{ xml?: string; videos?: string[] }>).detail;
+      if (d.xml) openXml(d.xml);
+      else if (d.videos) openVideos(d.videos);
+    };
+    window.addEventListener("jg-open-cut", f);
+    return () => window.removeEventListener("jg-open-cut", f);
+  }, [openXml, openVideos]);
+  const chooseVideos = async () => {
+    const r = await pickPath({ multiple: true, title: "Choose your video", filters: [{ name: "Video", extensions: ["mp4", "mov", "m4v", "mkv", "avi", "mts", "m2ts", "webm", "MP4", "MOV", "M4V", "MKV", "AVI", "MTS"] }] });
+    const v = Array.isArray(r) ? r : r ? [r] : [];
+    if (v.length) openVideos(v);
+  };
   const chooseXml = async () => {
     const r = await pickPath({ multiple: false, title: "Choose the synced timeline", filters: [{ name: "XML timeline", extensions: ["xml", "XML"] }] });
     if (typeof r === "string") openXml(r);
@@ -105,13 +197,21 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible }: {
     if (typeof r === "string" && need) openXml(need.path, r);
   };
 
+  const plain = !!scene && scene.cameras.length === 1; // one camera: usable before any cutting
+  const resume = useRef<Kept | null>(null);
   useEffect(() => {
-    setPlan(null);
+    const k = resume.current;
+    resume.current = null;
     setPast([]);
-    setLowers([]);
-    setSel(null);
+    setPick(null);
     setGone(null);
     setDraft(null);
+    setLevels([]);
+    setPlaying(false);
+    setLowers(k?.lowers ?? []);
+    setWords(k ? k.words : open?.words);
+    setGen((g) => g + 1);
+    setPlan(k?.plan ?? null);
     if (!scene) return;
     const ok = scene.sections.map((_, i) => i).filter((i) => !scene.extra[i]);
     const use = ok.length ? ok : scene.sections.map((_, i) => i);
@@ -119,9 +219,23 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible }: {
     // a whole wedding takes a long time to watch: begin with what fits in about 45 minutes
     let room = LONG;
     const start = use.filter((i) => (room -= scene.sections[i][1] - scene.sections[i][0]) > 0);
-    setPicked(len > LONG && start.length ? start : use);
-    setT(scene.sections[use[0]]?.[0] ?? 0);
+    const parts = k?.picked ?? (!plain && len > LONG && start.length ? start : use);
+    setPicked(parts);
+    if (!k && plain) setPlan({ main: 0, removed: [], cuts: parts.map((i) => ({ start: scene.sections[i][0], end: scene.sections[i][1], camera: 0 })) });
+    const t = k?.plan?.cuts[0]?.start ?? scene.sections[parts[0]]?.[0] ?? 0;
+    live.current.T = t;
+    setT(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scene]);
+  // the work is remembered, so closing the app loses nothing
+  useEffect(() => {
+    if (!open || !plan) return;
+    const t = setTimeout(() => {
+      const v: Kept = { open: { ...open, words: undefined }, plan, words, lowers, picked, at: Date.now() };
+      put(KEEP, JSON.stringify(v, (_, x) => (typeof x === "number" ? Math.round(x * 1e4) / 1e4 : x)));
+    }, 900);
+    return () => clearTimeout(t);
+  }, [open, plan, words, lowers, picked]);
 
   // ---------- making the cut
   const make = async () => {
@@ -134,7 +248,7 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible }: {
       const p = await invoke<Plan>("cut_plan", { scene, options: { pace: o.pace, remove_bad: o.remove_bad, silence: o.silence ? 2.5 : 0, main: o.main < 0 ? null : o.main, sections: picked } });
       if (!p.cuts.length) toast("Nothing usable was found in those parts. Try with Remove bad scenes off.");
       else {
-        if (plan) setPast((x) => [...x, plan]);
+        if (plan) keepPast();
         setPlan(p);
         setSel(null);
         setGone(null);
@@ -146,19 +260,26 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible }: {
     setBusy(false);
     setStep(null);
   };
-  const change = (cuts: Cut[], removed?: Removed[]) => {
+  const state = useRef<{ plan: Plan | null; words: Word[] | undefined; lowers: Lower[] }>({ plan, words, lowers });
+  state.current = { plan, words, lowers };
+  const keepPast = (s = state.current) => s.plan && setPast((x) => [...x.slice(-60), { plan: s.plan!, words: s.words, lowers: s.lowers }]);
+  const change = (cuts: Cut[], removed?: Removed[], from?: Plan) => {
     if (!plan || !scene) return;
-    setPast((x) => [...x.slice(-60), plan]);
+    keepPast({ ...state.current, plan: from ?? plan });
     const next = { ...plan, cuts, removed: removed ?? plan.removed };
     setPlan(next);
     setDraft(null);
     invoke<Cut[]>("cut_describe", { scene, cuts }).then((c) => c?.length === cuts.length && setPlan((p) => (p === next ? { ...p, cuts: c } : p))).catch(() => {});
   };
   const undo = () => {
-    if (!past.length) return;
-    setPlan(past[past.length - 1]);
+    const s = past[past.length - 1];
+    if (!s) return;
+    setPlan(s.plan);
+    setWords(s.words);
+    setLowers(s.lowers);
+    setGen((g) => g + 1);
     setPast((x) => x.slice(0, -1));
-    setSel(null);
+    setPick(null);
     setGone(null);
   };
 
@@ -181,6 +302,94 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible }: {
     }
     return last;
   }, [cuts, starts]);
+  /** Stretches that play straight through, with where they sit in the finished video. */
+  const runs = useMemo(() => {
+    const v: { a: number; b: number; out: number }[] = [];
+    cuts.forEach((c, i) => {
+      const l = v[v.length - 1];
+      if (l && Math.abs(l.b - c.start) < EPS) l.b = c.end;
+      else v.push({ a: c.start, b: c.end, out: starts[i] });
+    });
+    return v;
+  }, [cuts, starts]);
+  const inOf = useCallback((u: number, end = false) => {
+    const r = [...runs].reverse().find((r) => (end ? u > r.out + EPS : u >= r.out - EPS)) ?? runs[0];
+    return r ? Math.min(r.b, r.a + Math.max(0, u - r.out)) : 0;
+  }, [runs]);
+  const { outWords, hidden } = useMemo(() => {
+    const [outWords, hidden]: [Word[], Word[]] = [[], []];
+    let [last, skipped] = [-1, false];
+    for (const w of words ?? []) {
+      const mid = (w.start + w.end) / 2;
+      const r = runs.find((r) => mid >= r.a && mid < r.b);
+      if (!r) {
+        hidden.push(w);
+        skipped = true;
+      } else {
+        // words were taken out in between: don't run two half sentences into one caption
+        const fresh = skipped && outWords.length > 0 && runs.indexOf(r) !== last;
+        last = runs.indexOf(r);
+        skipped = false;
+        const f = (t: number) => r.out + Math.min(r.b, Math.max(r.a, t)) - r.a;
+        outWords.push({ ...w, brk: fresh ? 1 : w.brk, start: f(w.start), end: f(w.end), hold: w.hold == null ? w.hold : f(w.hold) });
+      }
+    }
+    return { outWords, hidden };
+  }, [words, runs]);
+  const [W, H] = o.tall ? [1080, 1920] : [1920, 1080];
+  const caps = useCaptions({
+    words: words && plan ? outWords : undefined, rev: `${gen}|${!!words}|${runs.map((r) => `${r.a.toFixed(2)}-${r.b.toFixed(2)}`).join()}`, style: cap, w: W, h: H, length: total || Infinity,
+    before: () => keepPast(),
+    save: (list) => {
+      setDraft(null);
+      setWords([...hidden, ...list.map((w) => ({ ...w, start: inOf(w.start), end: inOf(w.end, true), hold: w.hold == null ? w.hold : inOf(w.hold, true) }))].sort((a, b) => a.start - b.start));
+    },
+    toast,
+  });
+  const cues = caps.cues;
+  const pickedCue = pick?.row === "captions" && pick.id < cues.length ? pick.id : null;
+  const makeCaptions = async () => {
+    if (!scene || !plan) return;
+    // short parts taken out are listened to as well, so their words are there if they come back
+    const parts: [number, number][] = [];
+    for (const r of runs) {
+      const l = parts[parts.length - 1];
+      if (l && r.a >= l[1] && r.a - l[1] < 20 && scene.sections.some(([a, b]) => a <= l[0] + EPS && b >= r.b - EPS)) l[1] = r.b;
+      else parts.push([r.a, r.b]);
+    }
+    setHearing(true);
+    setPlaying(false);
+    try {
+      const t = await invoke<{ words: Word[] }>("cut_transcribe", { scene, main, parts, model: cap.model, language: cap.language, translate: cap.translate });
+      if (!t.words.length) toast("No speech was found in this video.");
+      else {
+        keepPast();
+        setWords(t.words);
+        setGen((g) => g + 1);
+      }
+    } catch (e) {
+      if (!/cancel/i.test(String(e))) toast(`Listening stopped: ${e}`);
+    }
+    setHearing(false);
+  };
+  // the sound, drawn along the finished video
+  const parts = plan && scene ? scene.sections.filter(([a, b]) => cuts.some((c) => c.start < b && c.end > a)) : [];
+  useEffect(() => {
+    if (!scene || !parts.length || !visible) return;
+    let off = false;
+    invoke<[number, number[]][]>("cut_levels", { scene, main, parts }).then((l) => !off && setLevels(l ?? [])).catch(() => {});
+    return () => void (off = true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scene, main, JSON.stringify(parts), visible]);
+  const sound = useMemo(() => {
+    const out = new Float32Array(Math.ceil(total * 10));
+    for (const r of runs) {
+      const l = [...levels].reverse().find((l) => l[0] <= r.a + 0.05);
+      if (l) for (let t = r.a; t < r.b; t += 0.1) out[Math.floor((r.out + t - r.a) * 10)] = l[1][Math.floor((t - l[0]) * 10)] ?? 0;
+    }
+    return out;
+  }, [levels, runs, total]);
+
   const cur = cuts.findIndex((c) => T >= c.start - 1e-6 && T < c.end - 1e-6);
   const section = scene?.sections.findIndex(([a, b]) => T >= a - 0.01 && T <= b + 0.01) ?? -1;
 
@@ -188,6 +397,7 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible }: {
   const vids = [useRef<HTMLVideoElement>(null), useRef<HTMLVideoElement>(null)];
   const snd = useRef<HTMLAudioElement>(null);
   const live = useRef({ on: 0, T: 0, last: 0, light: {} as Record<string, string>, asked: new Set<string>() });
+  const shownT = useRef(0);
   const [front, setFront] = useState(0);
   const urlOf = (p: string) => convertFileSrc(live.current.light[p] ?? p);
   const lighten = (p: string | undefined) => {
@@ -292,7 +502,13 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible }: {
         } else if (a.paused) a.play().catch(() => {});
       } else a?.pause();
       L.T = t;
-      setT(t);
+      // the timeline and captions read the clock themselves; the rest needs it now and then
+      const u = outOf(t);
+      const name = state.current.lowers.some((l) => { const x = u - outOf(l.at); return x > -0.1 && x < l.len + 0.1; });
+      if (name || t < shownT.current || t - shownT.current > 0.2 || cuts.findIndex((c) => t < c.end) !== cuts.findIndex((c) => shownT.current < c.end)) {
+        shownT.current = t;
+        setT(t);
+      }
       show(t, true);
       raf = requestAnimationFrame(tick);
     };
@@ -344,6 +560,16 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible }: {
     change([...cuts.slice(0, cur), { ...c, end: T }, { ...c, start: T }, ...cuts.slice(cur + 1)]);
     setSel(cur + 1);
   };
+  const deletePicked = () => {
+    if (pickedCue !== null) {
+      caps.remove(pickedCue);
+      setPick(null);
+    } else if (pick?.row === "names") {
+      keepPast();
+      setLowers((l) => l.filter((x) => x.id !== pick.id));
+      setPick(null);
+    } else takeOut();
+  };
   const takeOut = () => {
     const i = sel ?? cur;
     const c = cuts[i];
@@ -367,26 +593,34 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible }: {
     if (!visible || !plan) return;
     const k = (e: KeyboardEvent) => {
       const el = e.target as HTMLElement;
-      if (["INPUT", "TEXTAREA", "SELECT"].includes(el.tagName)) return;
+      if (["TEXTAREA", "SELECT"].includes(el.tagName) || (el.tagName === "INPUT" && !["checkbox", "range"].includes((el as HTMLInputElement).type))) return;
       if ((e.metaKey || e.ctrlKey) && e.key === "z") return e.preventDefault(), undo();
+      if (pickedCue !== null && e.altKey && (e.key === "ArrowLeft" || e.key === "ArrowRight")) return e.preventDefault(), caps.grab(pickedCue, "move", e.key === "ArrowLeft" ? -0.04 : 0.04, true);
       if (e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === " ") {
         e.preventDefault();
         setDraft(null);
         setPlaying((p) => !p);
       } else if (/^[1-9]$/.test(e.key) && scene && +e.key <= scene.cameras.length) setCamera(+e.key - 1);
-      else if (e.key === "s") split();
-      else if (e.key === "Delete" || e.key === "Backspace") takeOut();
+      else if (e.key === "s") pickedCue !== null ? caps.split(pickedCue, outOf(live.current.T)) : split();
+      else if (e.key === "Delete" || e.key === "Backspace") deletePicked();
     };
     window.addEventListener("keydown", k);
     return () => window.removeEventListener("keydown", k);
   });
 
   // ---------- results
-  const spec = (list: Cut[], tall: boolean) => {
+  const captionsFor = async (tall: boolean, base = 0) => {
+    if (!cues.length) return null;
+    const list = tall === o.tall ? cues : await caps.build(tall ? 1080 : 1920, tall ? 1920 : 1080, outWords);
+    const at = (t: number) => t - base;
+    const moved = base ? list.filter((c) => c.end > base).map((c): Cue => ({ ...c, start: Math.max(0, at(c.start)), end: at(c.end), words: c.words.map((w) => ({ ...w, start: Math.max(0, at(w.start)), end: Math.max(0, at(w.end)) })) })) : list;
+    return { cues: moved, template: cap.tplId, scale: cap.scale, position: cap.position };
+  };
+  const spec = async (list: Cut[], tall: boolean) => {
     const base = list.length ? outOf(list[0].start) : 0;
     return {
-      cuts: list, main, tall, voice: o.voice,
+      cuts: list, main, tall, voice: o.voice, captions: await captionsFor(tall, base),
       lowers: lowers.filter((l) => l.name.trim()).map((l) => plainLower(l, outOf(l.at) - base)).filter((l) => l.start + l.len > 0),
     };
   };
@@ -406,7 +640,7 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible }: {
     setBusy(true);
     setStep({ step: "Making the preview…", p: 0 });
     try {
-      setDraft(convertFileSrc(await invoke<string>("cut_draft", { scene, spec: spec(list.length ? list : cuts.slice(0, 1), o.tall), grade })));
+      setDraft(convertFileSrc(await invoke<string>("cut_draft", { scene, spec: await spec(list.length ? list : cuts.slice(0, 1), o.tall), grade })));
     } catch (e) {
       if (!/cancel/i.test(String(e))) toast(`Couldn't make the preview: ${e}`);
     }
@@ -418,10 +652,21 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible }: {
     const dir = await pickPath({ directory: true, title: "Where should the video go?", defaultPath: open.dir });
     if (typeof dir !== "string") return;
     try {
-      await invoke("job_autocut", { scene, spec: spec(cuts, false), grade, shape: { wide: o.wide, tall: o.alsoTall }, outDir: dir, name: `${open.name}_cut` });
+      await invoke("job_autocut", { scene, spec: await spec(cuts, false), grade, shape: { wide: o.wide, tall: o.alsoTall, tall_captions: o.alsoTall ? await captionsFor(true) : null }, outDir: dir, name: `${open.name}_cut` });
       toast("Exporting in the background. Follow it in Jobs (bottom left).");
     } catch (e) {
       toast(String(e));
+    }
+  };
+  const exportSrt = async () => {
+    if (!open || !cues.length) return;
+    const dest = await save({ title: "Save the captions", defaultPath: `${open.dir}/${open.name}_cut.srt`, filters: [{ name: "SRT", extensions: ["srt"] }] });
+    if (!dest) return;
+    try {
+      await invoke("caption_save", { cues, words: [], format: "srt", dest });
+      toast(`Saved ${baseName(dest)}`, dest);
+    } catch (e) {
+      toast(`Couldn't save: ${e}`);
     }
   };
   const exportXml = async () => {
@@ -436,6 +681,42 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible }: {
     }
   };
 
+  const last = useMemo(() => (scene ? null : kept()), [scene]);
+  const nowOut = useCallback(() => outOf(live.current.T), [outOf]);
+  const rows = useMemo<TRow[]>(() => {
+    if (!scene || !plan) return [];
+    const many = scene.cameras.length > 1;
+    return [
+      { id: "names", label: "Names", height: 26, hint: "Double-click to add a name", items: lowers.map((l) => ({ id: l.id, start: outOf(l.at), end: Math.min(total, outOf(l.at) + l.len), text: l.name || "Name", color: "#7a5a2c" })),
+        onAdd: (t) => { keepPast(); const id = Date.now(); setLowers((x) => [...x, { ...(x[x.length - 1] ?? { design: "box", side: "left", color: "#D8402F", len: 5, scale: 1 }), id, name: "", role: "", at: inOf(t) } as Lower]); setPick({ row: "names", id }); } },
+      { id: "captions", label: "Captions", height: 34, hint: words ? "No words here" : "Press Generate captions on the right", items: cues.map((c, i) => ({ id: i, start: c.start, end: c.end, text: c.text.replace(/\n/g, " ") })), onAdd: words ? (t) => setPick({ row: "captions", id: caps.add(t) }) : undefined },
+      { id: "picture", label: many ? "Cameras" : "Video", height: 38, items: cuts.map((c, i) => ({ id: i, start: starts[i], end: starts[i] + c.end - c.start, text: many ? scene.cameras[c.camera] : baseName(shotOf(scene, c.camera, c.start + 0.02)?.path ?? ""), color: camColor(c.camera), flag: !!c.note, title: `${(c.end - c.start).toFixed(1)} s${c.note ? `. ${c.note}` : ""}` })) },
+      { id: "sound", label: "Sound", height: 34, levels: { perSec: 10, data: sound } },
+    ];
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [scene, plan, lowers, cues, starts, sound, outOf, inOf, total, !!words]);
+  const held = useRef<{ plan: Plan; lowers: Lower[] } | null>(null);
+  const grab = (row: string, id: number, how: "move" | "start" | "end", d: number, done: boolean) => {
+    if (!scene || !plan) return;
+    if (row === "captions") return caps.grab(id, how, d, done);
+    const from = (held.current ??= { plan, lowers });
+    if (done) held.current = null;
+    if (row === "names") {
+      const l = from.lowers.find((x) => x.id === id);
+      if (!l) return;
+      const u = outOf(l.at);
+      const s = how === "end" ? u : Math.max(0, Math.min(u + d, how === "start" ? u + l.len - 1 : total - 1));
+      if (done) keepPast({ ...state.current, lowers: from.lowers });
+      setLowers(from.lowers.map((x) => (x.id !== id ? x : { ...x, at: how === "end" ? l.at : inOf(s), len: how === "move" ? l.len : how === "end" ? Math.max(1, l.len + d) : l.len + u - s })));
+      setDraft(null);
+    } else if (row === "picture" && how !== "move") {
+      const next = trimShot(scene, from.plan.cuts, id, how, d);
+      const out = fixRemoved(from.plan.removed, from.plan.cuts, next);
+      if (done) change(next, out, from.plan);
+      else setPlan({ ...from.plan, cuts: next, removed: out });
+    }
+  };
+
   // ================================================================ nothing open yet
   if (!scene)
     return (
@@ -444,7 +725,7 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible }: {
         <main className="stage">
           <div className="empty">
             <div className="empty-frame">
-              <h1>{need ? "Where are the clips?" : "Cut your synced cameras"}</h1>
+              <h1>{need ? "Where are the clips?" : "Edit it all in one place"}</h1>
               {busy ? (
                 <div className="progress big" aria-live="polite">
                   <div className="bar"><span style={{ width: `${(step?.p ?? 0) * 100}%` }} /></div>
@@ -458,29 +739,27 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible }: {
                 </>
               ) : (
                 <>
-                  <p>JoshGrade watches every camera, switches between them, and takes out what you would not use: covered lens, lost focus, bumps, empty shots and long silences. Everything it takes out can be put back.</p>
+                  <p>Cut, captions, names, colour and sound on one timeline. Auto cut takes out what you would not use (covered lens, lost focus, bumps, empty shots, long silences) and switches between synced cameras. Everything it takes out can be put back.</p>
                   <div className="empty-actions">
-                    <button className="primary" onClick={chooseXml}>Open a synced timeline (XML)…</button>
+                    {last && <button className="primary" onClick={() => { resume.current = last; setOpen(last.open); }}>Continue “{last.open.name}”</button>}
+                    <button className={last ? "" : "primary"} onClick={chooseVideos}>Open a video…</button>
+                    <button onClick={chooseXml}>Open a synced timeline (XML)…</button>
                     <button onClick={synced ?? toSync}>{synced ? "Use the clips from Sync" : "Sync clips first"}</button>
                   </div>
-                  <p className="formats">Opens timelines from PluralEyes, Premiere Pro and DaVinci Resolve (Final Cut Pro 7 XML). One camera works too.</p>
+                  <p className="formats">Synced timelines from PluralEyes, Premiere Pro and DaVinci Resolve open as Final Cut Pro 7 XML.</p>
                 </>
               )}
             </div>
           </div>
         </main>
-        <section className="panel" aria-label="Auto cut"><div className="group"><h2>How it works</h2><ol className="howto"><li>Open the synced timeline, or sync the clips here first.</li><li>Tick the parts you want and press <strong>Auto cut</strong>.</li><li>Play it. Press 1 or 2 to change the camera, or take a shot out.</li><li>Export the video, or a cut timeline for Premiere or DaVinci.</li></ol></div></section>
+        <section className="panel" aria-label="Timeline"><div className="group"><h2>How it works</h2><ol className="howto"><li>Open one video, or a synced timeline with your cameras.</li><li>Press <strong>Auto cut</strong>, or cut it yourself.</li><li>Press <strong>Generate captions</strong> and choose a design.</li><li>Drag anything on the timeline to move it, or pull its edges.</li><li>Export the video.</li></ol></div></section>
       </>
     );
 
   // ================================================================ open
   const whole = section >= 0 ? scene.sections[section] : scene.sections[picked[0] ?? 0];
-  // a long part is shown a few minutes at a time, or its shots would be too thin to click
-  const pages = whole[1] - whole[0] > PAGE * 1.5 ? Math.ceil((whole[1] - whole[0]) / PAGE) : 1;
-  const page = Math.max(0, Math.min(pages - 1, Math.floor((T - whole[0]) / PAGE)));
-  const seg: [number, number] = pages > 1 ? [whole[0] + page * PAGE, Math.min(whole[1], whole[0] + (page + 1) * PAGE)] : whole;
+  const seg = whole;
   const pct = (t: number) => `${((t - seg[0]) / (seg[1] - seg[0])) * 100}%`;
-  const inSeg = (x: { start: number; end: number }) => x.end > seg[0] && x.start < seg[1];
   const extras = scene.extra.filter(Boolean).length;
   const pickedLen = picked.reduce((a, i) => a + scene.sections[i][1] - scene.sections[i][0], 0);
   const chosen = sel !== null ? cuts[sel] : undefined;
@@ -517,103 +796,120 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible }: {
       <main className="stage ac-stage">
         <div className="tr-player">
           <FitFrame className={`tr-frame ac-frame ${o.tall ? "tall" : ""}`} ratio={o.tall ? 9 / 16 : 16 / 9}>
-            {[0, 1].map((k) => (
-              <video key={k} ref={vids[k]} muted playsInline preload="auto" className={front === k ? "front" : ""} style={{ objectPosition: `${(cuts[cur]?.focus ?? 0.5) * 100}% 50%` }} onClick={() => plan && setPlaying((p) => !p)} onError={(e) => lighten(e.currentTarget.dataset.path)} />
-            ))}
-            <audio ref={snd} preload="auto" />
-            {frame && !playing && <img className="ac-graded" src={frame} alt="" style={{ objectPosition: `${(cuts[cur]?.focus ?? 0.5) * 100}% 50%` }} />}
-            {cur >= 0 && lowers.map((l) => <LowerView key={l.id} l={l} t={outOf(T) - outOf(l.at)} w={o.tall ? 1080 : 1920} h={o.tall ? 1920 : 1080} />)}
-            {cur >= 0 && !draft && <span className="ac-tag" style={{ background: camColor(cuts[cur].camera) }}>{scene.cameras[cuts[cur].camera]}</span>}
-            {draft && <video className="ac-draft" src={draft} controls autoPlay />}
-            {busy && (
-              <div className="tr-veil" role="status">
-                <p>{step?.step}</p>
-                <div className="bar"><span style={{ width: `${(step?.p ?? 0) * 100}%` }} /></div>
-                <button onClick={() => invoke("cut_cancel")}>Stop</button>
-              </div>
+            {(fw, fh) => (
+              <>
+                {[0, 1].map((k) => (
+                  <video key={k} ref={vids[k]} muted playsInline preload="auto" className={front === k ? "front" : ""} style={{ objectPosition: `${(cuts[cur]?.focus ?? 0.5) * 100}% 50%` }} onClick={() => plan && setPlaying((p) => !p)} onError={(e) => lighten(e.currentTarget.dataset.path)} />
+                ))}
+                <audio ref={snd} preload="auto" />
+                {frame && !playing && <img className="ac-graded" src={frame} alt="" style={{ objectPosition: `${(cuts[cur]?.focus ?? 0.5) * 100}% 50%` }} />}
+                {cur >= 0 && lowers.map((l) => <LowerView key={l.id} l={l} t={outOf(T) - outOf(l.at)} w={W} h={H} />)}
+                {!!cues.length && caps.tpl && !draft && (
+                  <PlaceLayer drawn={caps.tpl.mode === "kinetic" ? caps.blocks : cap.position} onPlace={cap.setPosition} onTap={() => setPlaying((p) => !p)}>
+                    <CaptionOverlay clock={() => ({ t: outOf(live.current.T), stopped: !playing })} tpl={caps.tpl} cues={cues} blocks={caps.blocks} vw={W} vh={H} frameW={fw} frameH={fh} scale={cap.scale} position={cap.position} />
+                  </PlaceLayer>
+                )}
+                {cur >= 0 && !draft && scene.cameras.length > 1 && <span className="ac-tag" style={{ background: camColor(cuts[cur].camera) }}>{scene.cameras[cuts[cur].camera]}</span>}
+                {draft && <video className="ac-draft" src={draft} controls autoPlay />}
+                {(busy || hearing) && (
+                  <div className="tr-veil" role="status">
+                    <p>{hearing ? (capRun && capRun.percent >= 1 ? `Listening… ${capRun.percent.toFixed(0)}%` : capRun?.latest || "Listening…") : step?.step}</p>
+                    <div className="bar"><span style={{ width: hearing ? `${capRun?.percent ?? 0}%` : `${(step?.p ?? 0) * 100}%` }} /></div>
+                    <button onClick={() => invoke(hearing ? "media_cancel" : "cut_cancel")}>Stop</button>
+                  </div>
+                )}
+              </>
             )}
           </FitFrame>
           {plan && (
             <div className="etl-tools">
-              <button className="primary" onClick={() => { setDraft(null); setSel(null); setPlaying((p) => !p); }}>{playing ? "Pause" : "Play the cut"}</button>
-              <button disabled={busy} onClick={preview} title="A quick small render from here with the real colour, sound and names">Preview a minute with colour and sound</button>
-              {draft && <button onClick={() => setDraft(null)}>Back to the cut</button>}
+              <button className="primary" onClick={() => { setDraft(null); setPlaying((p) => !p); }}>{playing ? "Pause" : "Play"}</button>
+              <button disabled={busy} onClick={preview} title="A quick small render from here, exactly as the export will look and sound">Preview a minute with colour and sound</button>
+              {draft && <button onClick={() => setDraft(null)}>Back to editing</button>}
               <span className="muted small">{fmt(outOf(T))} of {fmt(total)}</span>
             </div>
           )}
         </div>
 
-        <div className="ac-edit">
-          <div
-            className="ac-line"
-            role="slider"
-            aria-label="Position in this part"
-            aria-valuemin={0}
-            aria-valuemax={Math.round(seg[1] - seg[0])}
-            aria-valuenow={Math.round(T - seg[0])}
-            onClick={(e) => {
-              const r = e.currentTarget.getBoundingClientRect();
-              const t = seg[0] + ((e.clientX - r.left) / r.width) * (seg[1] - seg[0]);
-              const i = cuts.findIndex((c) => t >= c.start && t < c.end);
-              const g = plan?.removed.findIndex((c) => t >= c.start && t < c.end) ?? -1;
-              setSel(i >= 0 ? i : null);
-              setGone(i < 0 && g >= 0 ? g : null);
-              seek(Math.min(seg[1] - 0.05, t));
-            }}
-          >
-            {!plan && scene.sources.filter((s) => s.camera !== null && s.from < seg[1] && s.to > seg[0]).map((s, i) => (
-              <span key={i} className="ac-src" style={{ left: pct(s.from), width: `${((s.to - s.from) / (seg[1] - seg[0])) * 100}%`, background: camColor(s.camera!), top: `${(s.camera! / scene.cameras.length) * 100}%`, height: `${100 / scene.cameras.length}%` }} />
-            ))}
-            {cuts.map((c, i) => inSeg(c) && (
-              <span key={i} className={`ac-shot ${i === sel ? "on" : ""}`} title={`${scene.cameras[c.camera]}, ${(c.end - c.start).toFixed(1)} s${c.note ? `. ${c.note}` : ""}`} style={{ left: pct(c.start), width: `${((c.end - c.start) / (seg[1] - seg[0])) * 100}%`, background: camColor(c.camera) }}>{c.note && <i aria-hidden>!</i>}</span>
-            ))}
-            {plan?.removed.map((r, i) => inSeg(r) && (
-              <span key={`r${i}`} className={`ac-gone ${i === gone ? "on" : ""}`} title={r.why} style={{ left: pct(r.start), width: `${((r.end - r.start) / (seg[1] - seg[0])) * 100}%` }} />
-            ))}
-            <span className="etl-head" style={{ left: pct(T) }} />
+        {plan ? (
+          <div className="ac-edit">
+            <Timeline
+              length={total}
+              now={nowOut}
+              playing={playing}
+              rows={rows}
+              marks={plan.removed.map((x, i) => ({ t: outOf(x.start), title: `${x.why}, ${(x.end - x.start).toFixed(1)} s taken out. Click to see or put back.`, on: i === gone, onClick: () => { setPlaying(false); setPick(null); setGone(i); } }))}
+              sel={pick}
+              onSelect={(p) => {
+                setPick(p);
+                setGone(null);
+                const it = p && rows.find((x) => x.id === p.row)?.items?.find((x) => x.id === p.id);
+                if (it && !playing && (nowOut() < it.start || nowOut() >= it.end)) seek(inOf(it.start) + 0.02);
+              }}
+              onSeek={(t) => seek(Math.min(inOf(t), cuts[cuts.length - 1].end - 0.03))}
+              onOpen={(row, id) => { const it = rows.find((x) => x.id === row)?.items?.find((x) => x.id === id); if (it) { seek(inOf(it.start) + 0.01); setPlaying(true); } }}
+              onGrab={grab}
+              tools={
+                gone !== null && plan.removed[gone] ? (
+                  <>
+                    <span className="small">{plan.removed[gone].why}, {(plan.removed[gone].end - plan.removed[gone].start).toFixed(1)} s</span>
+                    <button className="primary" onClick={() => putBack(gone)}>Put it back</button>
+                    <button onClick={() => setGone(null)}>Leave it out</button>
+                  </>
+                ) : (
+                  <>
+                    {pickedCue !== null || pick?.row === "captions" ? (
+                      <>
+                        {pickedCue !== null && <input className="tml-text" type="text" aria-label="Caption text" value={cues[pickedCue].text.replace(/\n/g, " ")} onChange={(e) => caps.text(pickedCue, e.target.value)} />}
+                        <CaptionTools c={caps} sel={pickedCue} setSel={(i) => setPick(i === null ? null : { row: "captions", id: i })} now={nowOut} />
+                      </>
+                    ) : pick?.row === "names" ? (
+                      <button onClick={deletePicked}>Delete this name</button>
+                    ) : (
+                      <>
+                        {scene.cameras.length > 1 && scene.cameras.map((n, c) => (
+                          <button key={c} className={(chosen ?? cuts[cur])?.camera === c ? "on" : ""} aria-pressed={(chosen ?? cuts[cur])?.camera === c} disabled={!camsAt(chosen ? chosen.start + 0.05 : T)[c]} onClick={() => setCamera(c)} title={`Shortcut: ${c + 1}`}><i className="cam" style={{ background: camColor(c) }} />{c + 1}. {n}</button>
+                        ))}
+                        {scene.cameras.length > 1 && <span className="sep" />}
+                        <button onClick={split} title="Shortcut: S">Split here</button>
+                        <button onClick={takeOut} disabled={cuts.length < 2} title="Shortcut: Delete">Take out this shot</button>
+                        {chosen?.note && <span className="warn-text small">{chosen.note}. Kept because someone is speaking.</span>}
+                      </>
+                    )}
+                    <span className="sep" />
+                    <button className="link" disabled={!past.length} onClick={undo}>Undo</button>
+                  </>
+                )
+              }
+            />
+            <p className="save-hint">Drag captions and names to move them, or pull the edges of any block. Red marks show where something was taken out: click one to put it back.{scene.cameras.length > 1 ? " Press 1 or 2 while it plays to change the camera." : ""}</p>
           </div>
-          <div className="ac-key">
-            {pages > 1 && (
-              <span className="ac-pages">
-                <button className="link" aria-label="Earlier" disabled={page === 0} onClick={() => seek(whole[0] + (page - 1) * PAGE)}>‹</button>
-                {fmt(seg[0] - whole[0])} to {fmt(seg[1] - whole[0])} of {fmt(whole[1] - whole[0])}
-                <button className="link" aria-label="Later" disabled={page === pages - 1} onClick={() => seek(whole[0] + (page + 1) * PAGE + 0.01)}>›</button>
-              </span>
-            )}
-            {scene.cameras.map((n, c) => <span key={c}><i style={{ background: camColor(c) }} />{n}{plan && c === main ? " (main)" : ""}</span>)}
-            {plan && <span><i className="cutout" />Taken out</span>}
-          </div>
-          {plan && (
-            <div className="etl-tools">
-              {gone !== null && plan.removed[gone] ? (
-                <>
-                  <span className="small">{plan.removed[gone].why}, {(plan.removed[gone].end - plan.removed[gone].start).toFixed(1)} s</span>
-                  <button className="primary" onClick={() => putBack(gone)}>Put it back</button>
-                </>
-              ) : (
-                <>
-                  {scene.cameras.length > 1 && scene.cameras.map((n, c) => (
-                    <button key={c} className={(chosen ?? cuts[cur])?.camera === c ? "on" : ""} aria-pressed={(chosen ?? cuts[cur])?.camera === c} disabled={!camsAt(chosen ? chosen.start + 0.05 : T)[c]} onClick={() => setCamera(c)} title={`Shortcut: ${c + 1}`}>{c + 1}. {n}</button>
-                  ))}
-                  <span className="sep" />
-                  <button onClick={split} title="Shortcut: S">Split here</button>
-                  <button onClick={takeOut} disabled={cuts.length < 2} title="Shortcut: Delete">Take out this shot</button>
-                  {chosen?.note && <span className="warn-text small">{chosen.note}. Kept because someone is speaking.</span>}
-                </>
-              )}
-              <span className="sep" />
-              <button className="link" disabled={!past.length} onClick={undo}>Undo</button>
+        ) : (
+          <div className="ac-edit">
+            <div
+              className="ac-line"
+              role="slider"
+              aria-label="Position in this part"
+              aria-valuemin={0}
+              aria-valuemax={Math.round(seg[1] - seg[0])}
+              aria-valuenow={Math.round(T - seg[0])}
+              onClick={(e) => {
+                const r = e.currentTarget.getBoundingClientRect();
+                seek(Math.min(seg[1] - 0.05, seg[0] + ((e.clientX - r.left) / r.width) * (seg[1] - seg[0])));
+              }}
+            >
+              {scene.sources.filter((s) => s.camera !== null && s.from < seg[1] && s.to > seg[0]).map((s, i) => (
+                <span key={i} className="ac-src" style={{ left: pct(s.from), width: `${((s.to - s.from) / (seg[1] - seg[0])) * 100}%`, background: camColor(s.camera!), top: `${(s.camera! / scene.cameras.length) * 100}%`, height: `${100 / scene.cameras.length}%` }} />
+              ))}
+              <span className="etl-head" style={{ left: pct(T) }} />
             </div>
-          )}
-          {plan ? (
-            <p className="save-hint">Press 1 or 2 while it plays to change the camera from that moment. Click a shot to change just that one. Click a striped part to see why it went, or put it back.</p>
-          ) : (
+            <div className="ac-key">{scene.cameras.map((n, c) => <span key={c}><i style={{ background: camColor(c) }} />{n}</span>)}</div>
             <p className="save-hint">Tick the parts you want on the left, then press Auto cut on the right.</p>
-          )}
-        </div>
+          </div>
+        )}
       </main>
 
-      <section className="panel" aria-label="Auto cut settings">
+      <section className="panel" aria-label="Timeline settings">
         <div className="group">
           <h2>Auto cut</h2>
           <label className="field"><span>Pace</span>
@@ -640,6 +936,16 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible }: {
           </p>
         </div>
 
+        {plan && (
+          <>
+            <EngineGroup c={cap}>
+              <button className={`${words ? "" : "primary "}wide`} disabled={hearing || busy || !ready} onClick={makeCaptions}>{hearing ? "Listening…" : words ? "Generate again" : "Generate captions"}</button>
+              {words && <p className="save-hint">Generating again replaces the captions, with your changes. Undo brings them back.</p>}
+            </EngineGroup>
+            {words && <DesignGroup c={cap} />}
+          </>
+        )}
+
         <div className="group">
           <h2>Colour</h2>
           <label className="check"><input type="checkbox" checked={o.grade} onChange={(e) => set("grade", e.target.checked)} /> Correct and match the cameras</label>
@@ -662,7 +968,7 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible }: {
         {plan && (
           <div className="group">
             <h2>Names (lower thirds)</h2>
-            <LowerList list={lowers} set={(l) => { setLowers(l); setDraft(null); }} now={() => T} clock={(t) => fmt(outOf(t))} show={(l) => { setPlaying(false); seek(l.at + 1.2); }} />
+            <LowerList list={lowers} set={(l) => { if (l.length !== lowers.length) keepPast(); setLowers(l); setDraft(null); }} now={() => T} clock={(t) => fmt(outOf(t))} show={(l) => { setPlaying(false); seek(l.at + 1.2); }} />
           </div>
         )}
 
@@ -675,8 +981,9 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible }: {
           <label className="check"><input type="checkbox" checked={o.wide} onChange={(e) => set("wide", e.target.checked)} /> Wide 16:9</label>
           <label className="check"><input type="checkbox" checked={o.alsoTall} onChange={(e) => set("alsoTall", e.target.checked)} /> Tall 9:16 (follows the face)</label>
           <button className="primary wide" disabled={!cuts.length || !(o.wide || o.alsoTall)} onClick={exportVideo}>Export video…</button>
+          <button className="wide" disabled={!cues.length} onClick={exportSrt}>Save captions (SRT)…</button>
           <button className="wide" disabled={!cuts.length} onClick={exportXml}>Export cut for Premiere / DaVinci…</button>
-          <p className="save-hint">The Premiere / DaVinci timeline has the cuts and the sound, without the colour and names.</p>
+          <p className="save-hint">The Premiere / DaVinci timeline has the cuts and the sound, without the colour, names and captions. Bring the captions in with the SRT.</p>
         </div>
       </section>
     </>

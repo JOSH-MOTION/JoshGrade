@@ -53,7 +53,12 @@ fn main() {
                 }
                 "render" => {
                     let r: RenderSpec = serde_json::from_value(v["spec"].clone()).unwrap();
-                    render(&t, &s, &r, None, Path::new(&a[4]), &never, &mut |_| {}).unwrap();
+                    render(&t, &s, &r, a.get(5).map(Path::new), Path::new(&a[4]), &never, &mut |_| {}).unwrap();
+                }
+                "videos" => println!("{}", serde_json::to_string(&Scene::from_videos(v["paths"].as_array().unwrap().iter().map(|p| ffmpeg::probe(&t, Path::new(p.as_str().unwrap())).unwrap()).collect())).unwrap()),
+                "levels" => {
+                    let p: Vec<(f64, f64)> = serde_json::from_value(v["parts"].clone()).unwrap();
+                    println!("{}", serde_json::to_string(&listen(&t, &s, v["main"].as_u64().unwrap() as usize, &p, &never)).unwrap());
                 }
                 "lower" => println!("{}", serde_json::to_string(&media_core::lower::layout(&serde_json::from_value(v["lower"].clone()).unwrap(), v["width"].as_u64().unwrap() as u32, v["height"].as_u64().unwrap() as u32)).unwrap()),
                 _ => {
@@ -85,6 +90,12 @@ fn main() {
             let k = std::time::Instant::now();
             let spec = RenderSpec { cuts: p.cuts.clone(), main: p.main, voice: true, tall: a.contains(&"tall".into()), draft: a.contains(&"draft".into()), ..Default::default() };
             let mut spec = spec;
+            if a.contains(&"captioned".into()) {
+                // a caption every second and a half, over every kind of cut
+                let end: f64 = spec.cuts.iter().map(|c| c.end - c.start).sum();
+                let cues = (0..(end / 1.5) as usize).map(|i| media_core::captions::Cue { start: i as f64 * 1.5, end: i as f64 * 1.5 + 1.5, text: format!("caption {i}"), words: vec![] }).collect();
+                spec.captions = Some(Captions { cues, template: "box".into(), scale: 1.0, position: "bottom".into() });
+            }
             if a.contains(&"graded".into()) {
                 // the same correction the app makes: one per file
                 let g = grade_core::Settings { adjust: grade_core::Adjust { vibrance: 15.0, ..Default::default() }, ..Default::default() };

@@ -136,6 +136,41 @@ pub fn cut_open_sync(report: SyncReport) -> Result<Scene, String> {
     if s.sections.is_empty() { Err("No synced video clips.".into()) } else { Ok(s) }
 }
 
+/// Plain videos on the timeline, without syncing anything.
+#[tauri::command]
+pub async fn cut_open_videos(paths: Vec<String>) -> Result<Scene, String> {
+    blocking(move || {
+        let t = tools()?;
+        let infos: Vec<_> = paths.iter().filter_map(|p| ffmpeg::probe(&t, Path::new(p)).ok()).filter(|i| i.has_video && i.duration > 0.5).collect();
+        if infos.is_empty() { Err("Those files aren't videos JoshGrade can read.".into()) } else { Ok(Scene::from_videos(infos)) }
+    })
+    .await
+}
+
+/// How loud each stretch is (10 values a second), for drawing the sound on the timeline.
+#[tauri::command]
+pub async fn cut_levels(state: CSt<'_>, scene: Scene, main: usize, parts: Vec<(f64, f64)>) -> Result<Heard, String> {
+    let st = Arc::clone(&state);
+    blocking(move || {
+        let t = tools()?;
+        let never = AtomicBool::new(false);
+        Ok(parts.iter().map(|p| hear(&st, &t, &scene, main, *p, &never)).collect())
+    })
+    .await
+}
+
+fn hear(st: &CutState, t: &Tools, scene: &Scene, main: usize, p: (f64, f64), cancel: &AtomicBool) -> (f64, Vec<f32>) {
+    let key = format!("{p:?}|{main}|{:?}", scene.sources.iter().filter(|s| s.from < p.1 && p.0 < s.to).map(|s| &s.path).collect::<Vec<_>>());
+    if let Some(v) = st.heard.lock().unwrap().get(&key) {
+        return v.clone();
+    }
+    let v = multicam::listen(t, scene, main, &[p], cancel).pop().unwrap_or((p.0, vec![]));
+    if !cancel.load(Ordering::Relaxed) {
+        st.heard.lock().unwrap().insert(key, v.clone());
+    }
+    v
+}
+
 #[tauri::command]
 pub fn cut_cancel(state: CSt<'_>) {
     state.cancel.store(true, Ordering::Relaxed);
@@ -182,19 +217,10 @@ pub async fn cut_plan(app: AppHandle, state: CSt<'_>, scene: Scene, options: Pla
         let mut sound: Heard = Vec::new();
         for (k, p) in parts.iter().enumerate() {
             say(&app, "Listening for speech and pauses…", k as f64 / parts.len() as f64);
-            let key = format!("{:?}|{main}|{:?}", p, scene.sources.iter().filter(|s| s.from < p.1 && p.0 < s.to).map(|s| &s.path).collect::<Vec<_>>());
-            let had = st.heard.lock().unwrap().get(&key).cloned();
-            let v = match had {
-                Some(v) => v,
-                None => {
-                    let v = multicam::listen(&t, &scene, main, &[*p], &st.cancel).pop().unwrap_or((p.0, vec![]));
-                    if st.cancel.load(Ordering::Relaxed) {
-                        return Err("cancelled".into());
-                    }
-                    st.heard.lock().unwrap().insert(key, v.clone());
-                    v
-                }
-            };
+            let v = hear(&st, &t, &scene, main, *p, &st.cancel);
+            if st.cancel.load(Ordering::Relaxed) {
+                return Err("cancelled".into());
+            }
             sound.push(v);
         }
         Ok(multicam::plan(&scene, &watched, &sound, &options))
@@ -350,6 +376,9 @@ pub async fn cut_save_xml(scene: Scene, cuts: Vec<Cut>, main: usize, dest: Strin
 pub struct Shape {
     wide: bool,
     tall: bool,
+    /// Lines are shorter on a tall video, so it has its own captions.
+    #[serde(default)]
+    tall_captions: Option<multicam::Captions>,
 }
 
 /// Export the finished cut in the background.
@@ -366,6 +395,9 @@ pub fn job_autocut(app: AppHandle, state: CSt<'_>, scene: Scene, spec: RenderSpe
         let mut outs = Vec::new();
         for (i, tall) in kinds.iter().enumerate() {
             spec.tall = *tall;
+            if *tall {
+                spec.captions = shape.tall_captions.clone();
+            }
             let end = if *tall { "_9x16" } else { "" };
             let mut out = Path::new(&out_dir).join(format!("{name}{end}.mp4"));
             let mut k = 2;

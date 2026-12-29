@@ -34,7 +34,7 @@ SPEC = {}
 def engine(cmd, args):
     a = json.loads(args)
     if cmd == "kinetic_layout": return run("layout", tmp(a))
-    if cmd == "caption_cues": return run("cues", tmp(a["words"]), a["template"])
+    if cmd == "caption_cues": return run("cues", tmp(a["words"]), a["template"], *[str(a[k]) for k in ("width", "height", "scale", "lines", "wordsAtOnce")])
     if cmd == "trailer_suggest": return run("suggest", V + "/sermon.mp4", tmp(a["words"]), str(a["seconds"]))
     if cmd in ("trailer_draft", "job_trailer"):
         SPEC[cmd] = a
@@ -42,7 +42,7 @@ def engine(cmd, args):
         out = V + "/ui_draft.mp4"; run("render", tmp({**a["spec"], "draft": True}), out)
         return json.dumps("ui_draft.mp4")
     return "null"
-words = json.load(open(V + "/words.json"))
+words = json.loads(run("spread", V + "/words.json"))
 MOCK = """
 let cb=0; window.__SUBS__={};
 window.__TAURI_EVENT_PLUGIN_INTERNALS__={unregisterListener:()=>{}};

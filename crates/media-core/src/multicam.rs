@@ -213,6 +213,20 @@ impl Scene {
         Scene { sources: v, ..Default::default() }.finish(keys)
     }
 
+    /// Plain videos, one after another: a one-camera edit.
+    pub fn from_videos(infos: Vec<MediaInfo>) -> Scene {
+        let (mut v, mut t) = (Vec::new(), 0.0);
+        for info in infos {
+            let to = t + info.duration;
+            v.push(Source { path: info.path.clone(), camera: Some(0), start: t, rate: 1.0, from: t, to, info });
+            t = to + 5.0;
+        }
+        let keys = v.iter().map(|_| Some("one".to_string())).collect();
+        let mut s = Scene { sources: v, ..Default::default() }.finish(keys);
+        s.cameras = vec!["Video".into()];
+        s
+    }
+
     /// From a synced timeline saved as XML (Final Cut Pro 7 XML: PluralEyes, Premiere, Resolve).
     /// `find` gives a file's details, or None if it isn't there.
     pub fn from_xml(xml: &str, find: &mut dyn FnMut(&str) -> Option<MediaInfo>) -> Result<Scene, Error> {
@@ -299,7 +313,7 @@ impl Scene {
     }
 
     /// Next moment after `t` when some file starts or stops.
-    fn next_edge(&self, t: f64) -> f64 {
+    pub fn next_edge(&self, t: f64) -> f64 {
         self.sources.iter().flat_map(|s| [s.from, s.to]).filter(|e| *e > t + 1e-6).fold(f64::MAX, f64::min)
     }
 }
@@ -1101,9 +1115,20 @@ pub struct RenderSpec {
     /// Clean the voice (always levelled for online).
     pub voice: bool,
     pub lowers: Vec<Lower>,
+    /// Captions, in the finished video's time.
+    pub captions: Option<Captions>,
     /// A .cube file for each cut (same order), or empty.
     pub luts: Vec<Option<String>>,
     pub draft: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Captions {
+    pub cues: Vec<crate::captions::Cue>,
+    pub template: String,
+    pub scale: f32,
+    pub position: String,
 }
 
 pub fn size(scene: &Scene, spec: &RenderSpec) -> (u32, u32) {
@@ -1189,6 +1214,12 @@ fn pieces(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Path>,
         }
     };
     let codec = if spec.draft { vec!["-c:v".into(), "libx264".into(), "-preset".into(), "ultrafast".into(), "-crf".into(), "26".into()] } else { video_codec(tools, w, h, fps) };
+    // one caption file for the whole video: each shot is drawn at its real time, so a caption
+    // carries on through a change of camera instead of starting again
+    let caps = spec.captions.as_ref().filter(|c| !c.cues.is_empty()).and_then(|c| Some((c, crate::templates::template(&c.template)?)));
+    if let Some((c, tpl)) = caps {
+        std::fs::write(work.join("captions.ass"), crate::templates::to_ass(&c.cues, tpl, &crate::templates::RenderOpts { width: w, height: h, scale: if c.scale > 0.0 { c.scale } else { 1.0 }, position: c.position.clone() }))?;
+    }
     // ---- picture, one shot at a time: steady memory however long the video is
     let mut list = String::new();
     let mut done = 0usize;
@@ -1223,6 +1254,10 @@ fn pieces(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Path>,
                 let a = format!("l{k}_{part}.ass");
                 std::fs::write(work.join(&a), crate::kinetic::to_ass(&[], w, h) + &lower::to_ass_events(&spec.lowers, w, h, at))?;
                 vf.push_str(&format!(",ass={a}:fontsdir='{}'", filter_path(&fd.to_string_lossy())));
+            }
+            if caps.is_some_and(|c| c.0.cues.iter().any(|c| c.start < at + take as f64 / fps && c.end > at)) {
+                // frames are counted in whole steps here (one tick = one frame), so nothing is rounded
+                vf.push_str(&format!(",setpts=PTS-STARTPTS+{done},ass=captions.ass:fontsdir='{}',setpts=PTS-STARTPTS,fps={fps_s}", filter_path(&fd.to_string_lossy())));
             }
             cmd.current_dir(work).args(["-an", "-sn", "-dn", "-vf", &vf, "-frames:v", &take.to_string()]).args(&codec);
             // every piece encoded the same way, so they join without re-encoding

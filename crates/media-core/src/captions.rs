@@ -85,6 +85,15 @@ pub struct Word {
     pub start: f64,
     pub end: f64,
     pub prob: f32,
+    /// Set by the user's own edits: 1 = a caption starts at this word, -1 = never start one here.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub brk: i8,
+    /// The user set how long the caption ending with this word stays up (until this time).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<f64>,
+}
+fn is_zero(v: &i8) -> bool {
+    *v == 0
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,10 +122,12 @@ pub struct TranscribeProgress {
 const SR: usize = 16000;
 const CHUNK: usize = SR * 300; // work in ~5-minute pieces (memory + cancel points)
 
+/// `part`: only this stretch of the file (start, length in seconds); times count from its start.
 pub fn transcribe(
     tools: &Tools,
     ctx: &WhisperContext,
     path: &Path,
+    part: Option<(f64, f64)>,
     opts: &TranscribeOptions,
     cancel: &AtomicBool,
     progress: &mut dyn FnMut(TranscribeProgress),
@@ -125,7 +136,7 @@ pub fn transcribe(
     if !info.has_audio {
         return Err(Error::Other(format!("{} has no sound to caption", ffmpeg::file_name(path))));
     }
-    let duration = info.duration.max(0.1);
+    let duration = part.map(|p| p.1).unwrap_or(info.duration).max(0.1);
     let mut words: Vec<Word> = Vec::new();
     let mut language = opts.language.clone();
     let mut pending: Vec<f32> = Vec::new();
@@ -168,7 +179,7 @@ pub fn transcribe(
                 if let Some((bytes, s, e, p, n)) = cur.take() {
                     let text = String::from_utf8_lossy(&bytes).trim().to_string();
                     if !text.is_empty() {
-                        words.push(Word { text, start: s, end: e.max(s + 0.05), prob: p / n.max(1) as f32 });
+                        words.push(Word { text, start: s, end: e.max(s + 0.05), prob: p / n.max(1) as f32, brk: 0, hold: None });
                     }
                 }
             };
@@ -213,7 +224,7 @@ pub fn transcribe(
     };
     progress(TranscribeProgress { percent: 0.0, latest: String::new() });
 
-    ffmpeg::stream_audio(tools, path, SR as u32, None, None, |s| {
+    ffmpeg::stream_audio(tools, path, SR as u32, part.map(|p| p.0), part.map(|p| p.1), |s| {
         if failure.is_some() {
             return;
         }
@@ -244,6 +255,7 @@ pub fn transcribe(
     words.sort_by(|a, b| a.start.partial_cmp(&b.start).unwrap());
     // Remove whisper's occasional repeated-hallucination loops (same phrase many times in a row).
     dedupe_loops(&mut words);
+    let words = spread_crammed(&words);
     progress(TranscribeProgress { percent: 100.0, latest: String::new() });
     Ok(Transcript { language, duration, words })
 }
@@ -323,7 +335,6 @@ fn is_abbrev(w: &str) -> bool {
 }
 
 pub fn build_cues(words: &[Word], style: &CueStyle) -> Vec<Cue> {
-    let words = &spread_crammed(words)[..];
     let max_total = style.max_chars * style.max_lines.max(1);
     let mut cues: Vec<Cue> = Vec::new();
     let mut cur: Vec<&Word> = Vec::new();
@@ -351,7 +362,8 @@ pub fn build_cues(words: &[Word], style: &CueStyle) -> Vec<Cue> {
             // Start a new caption at a sentence end, and at a comma once the caption is well filled.
             let next_capital = w.text.chars().next().map(|c| c.is_uppercase()).unwrap_or(false);
             let natural = (sentence_end && (len(&cur) >= 12 || gap > 0.25 || next_capital)) || (clause_end && len(&cur) as f64 > max_total as f64 * 0.6);
-            if gap > 0.7 || too_long || too_slow || too_many || natural {
+            let auto = gap > 0.7 || too_slow || natural;
+            if w.brk > 0 || too_long || too_many || (auto && w.brk == 0) {
                 push(&mut cur, &mut cues);
             }
         }
@@ -365,7 +377,8 @@ pub fn build_cues(words: &[Word], style: &CueStyle) -> Vec<Cue> {
         let c = &mut cues[i];
         // between two phrases of one flow the words stay up until the next ones: an empty
         // frame or two in between looks like flicker
-        c.end = if next - c.end < 0.9 { next } else { (c.end + 0.4).max(c.start + 0.8).min(next) };
+        let hold = c.words.last().and_then(|w| w.hold);
+        c.end = if let Some(h) = hold { h.min(next).max(c.start + 0.1) } else if next - c.end < 0.9 { next } else { (c.end + 0.4).max(c.start + 0.8).min(next) };
     }
     cues
 }
@@ -647,16 +660,38 @@ mod timing_tests {
     fn repeated_phrases_get_time_and_captions_never_blink() {
         // real timings from a pastor's greeting
         let raw = [("God", 0.1, 0.53), ("bless", 0.53, 1.44), ("you,", 1.44, 2.01), ("God", 2.01, 2.06), ("bless", 2.03, 2.08), ("you,", 2.07, 2.12), ("God", 2.1, 2.15), ("bless", 2.12, 2.17), ("you.", 2.16, 2.24), ("My", 2.34, 2.44), ("name", 2.44, 2.82), ("is", 2.85, 3.05), ("Smith", 3.05, 3.6), ("from", 5.6, 5.82)];
-        let words: Vec<Word> = raw.iter().map(|w| Word { text: w.0.into(), start: w.1, end: w.2, prob: 0.9 }).collect();
+        let words: Vec<Word> = raw.iter().map(|w| Word { text: w.0.into(), start: w.1, end: w.2, prob: 0.9, brk: 0, hold: None }).collect();
         let v = spread_crammed(&words);
         assert!(v.windows(2).all(|p| p[1].start - p[0].start > 0.09), "{v:?}");
         assert_eq!((v[0].start, v[9].start, v[13].start), (0.1, 2.34, 5.6), "well-timed words stay");
         for max_words in [1, 3, 0] {
-            let c = build_cues(&words, &CueStyle { max_chars: 28, max_lines: 2, max_words, uppercase: false });
+            let c = build_cues(&v, &CueStyle { max_chars: 28, max_lines: 2, max_words, uppercase: false });
             for p in c.windows(2) {
                 let gap = p[1].start - p[0].end;
                 assert!(gap.abs() < 1e-9 || gap > 0.4, "blink of {gap:.3} s: {p:?}");
             }
         }
+    }
+
+    #[test]
+    fn the_users_own_breaks_and_lengths_survive_any_template() {
+        let mut words: Vec<Word> = "God will usher you into the New Year with joy and with peace in your home".split(' ').enumerate()
+            .map(|(i, t)| Word { text: t.into(), start: i as f64 * 0.4, end: i as f64 * 0.4 + 0.35, prob: 0.9, brk: 0, hold: None }).collect();
+        words[4].brk = 1; // moved by hand: "into the New Year" is its own caption...
+        words[7].hold = Some(3.1); // ...and goes away early
+        words[8].brk = 1;
+        for (max_chars, max_words) in [(20, 0), (42, 0), (28, 4), (28, 2)] {
+            let c = build_cues(&words, &CueStyle { max_chars, max_lines: 2, max_words, uppercase: false });
+            assert!(c.iter().any(|c| c.words[0].text == "into" && c.start == words[4].start), "{max_chars} {max_words}");
+            assert!(c.iter().any(|c| c.words.last().unwrap().text == "Year" && c.end == 3.1), "{max_chars} {max_words}: {c:?}");
+            assert!(c.iter().any(|c| c.words[0].text == "with"));
+        }
+        // joined captions stay joined where they fit
+        let mut w2 = words[..4].to_vec();
+        w2[1].text = "bless.".into();
+        w2[2].text = "You".into();
+        assert_eq!(build_cues(&w2, &CueStyle { max_chars: 42, max_lines: 2, max_words: 0, uppercase: false }).len(), 2);
+        w2[2].brk = -1;
+        assert_eq!(build_cues(&w2, &CueStyle { max_chars: 42, max_lines: 2, max_words: 0, uppercase: false }).len(), 1);
     }
 }

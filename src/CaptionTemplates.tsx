@@ -12,8 +12,8 @@ export type Template = {
   box_color: string | null; box_alpha: number; glow: string; spacing: number; tilt: number;
   position: string; char_w: number; em: number; max_words: number; max_lines: number; max_chars: number;
 };
-export type Word = { text: string; start: number; end: number; prob: number };
-export type Cue = { start: number; end: number; text: string; words: Word[] };
+export type { Cue, Word } from "./captionEdit";
+import type { Cue } from "./captionEdit";
 
 const rgba = (hex: string, a: number) => {
   const v = parseInt(hex.replace("#", ""), 16);

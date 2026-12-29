@@ -62,7 +62,7 @@ export function PreviewNote({ p }: { p: ReturnType<typeof usePreviewSource> }) {
 }
 
 /** The biggest frame of this shape that fits the space, so nothing is cropped or stretched. */
-export function FitFrame({ ratio, className, style, children }: { ratio: number; className: string; style?: CSSProperties; children: ReactNode }) {
+export function FitFrame({ ratio, className, style, children }: { ratio: number; className: string; style?: CSSProperties; children: ReactNode | ((w: number, h: number) => ReactNode) }) {
   const ref = useRef<HTMLDivElement>(null);
   const [room, setRoom] = useState({ w: 0, h: 0 });
   useEffect(() => {
@@ -75,7 +75,7 @@ export function FitFrame({ ratio, className, style, children }: { ratio: number;
   const w = Math.floor(Math.min(room.w, room.h * ratio));
   return (
     <div className="fit" ref={ref}>
-      <div className={className} style={{ ...style, width: w, height: Math.round(w / ratio) }}>{children}</div>
+      <div className={className} style={{ ...style, width: w, height: Math.round(w / ratio) }}>{typeof children === "function" ? children(w, Math.round(w / ratio)) : children}</div>
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import { RefObject, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { CaptionView, Cue, Template } from "./CaptionTemplates";
 import { KBlock, KineticView } from "./Kinetic";
 
@@ -15,20 +15,23 @@ function pickAt(list: { start: number; end: number }[], t: number, stopped: bool
  * Captions over the player. It keeps its own clock (every screen refresh, not the player's four
  * ticks a second) and redraws only when something on screen changes.
  */
-export function CaptionOverlay({ player, tpl, cues, blocks, vw, vh, frameW, frameH, scale, position }: {
-  player: RefObject<HTMLVideoElement | null>;
+export function CaptionOverlay({ clock, tpl, cues, blocks, vw, vh, frameW, frameH, scale, position }: {
+  /** Where the video is, and whether it stands still. Null = no video yet. */
+  clock: () => { t: number; stopped: boolean } | null;
   tpl: Template; cues: Cue[]; blocks: KBlock[]; vw: number; vh: number; frameW: number; frameH: number; scale: number; position: string;
 }) {
   const kinetic = tpl.mode === "kinetic";
   const [at, setAt] = useState({ i: -1, t: 0 });
   const last = useRef("");
+  const read = useRef(clock);
+  read.current = clock;
   useEffect(() => {
     let raf = 0;
     last.current = "";
     const tick = () => {
-      const v = player.current;
+      const v = read.current();
       if (v) {
-        const n = pickAt(kinetic ? blocks : cues, v.currentTime, v.paused || v.ended);
+        const n = pickAt(kinetic ? blocks : cues, v.t, v.stopped);
         let sig = `${n.i}`;
         if (n.i >= 0) {
           if (kinetic) sig += `:${blocks[n.i].rows.filter((r) => n.t >= r.at).length}`;
@@ -49,7 +52,7 @@ export function CaptionOverlay({ player, tpl, cues, blocks, vw, vh, frameW, fram
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
-  }, [player, kinetic, tpl.mode, cues, blocks]);
+  }, [kinetic, tpl.mode, cues, blocks]);
   if (at.i < 0) return null;
   if (kinetic) return <KineticView blocks={blocks} t={at.t} w={vw} h={vh} />;
   return cues[at.i] ? <CaptionView tpl={tpl} cue={cues[at.i]} t={at.t} frameW={frameW} frameH={frameH} scale={scale} position={position} cueKey={at.i} /> : null;

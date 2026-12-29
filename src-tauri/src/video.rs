@@ -213,6 +213,85 @@ pub async fn caption_download(app: AppHandle, state: VSt<'_>, id: String) -> Res
     .await
 }
 
+/// The caption engine, loaded once and kept.
+fn engine(app: &AppHandle, st: &VideoState, dir: &Path, model: &str) -> Result<Arc<whisper_rs::WhisperContext>, String> {
+    let mp = captions::model_path(dir, model).ok_or("unknown caption engine")?;
+    if !mp.exists() {
+        return Err("Download the caption engine first.".into());
+    }
+    let mut w = st.whisper.lock().unwrap();
+    if let Some((id, c)) = &*w {
+        if id == model {
+            return Ok(c.clone());
+        }
+    }
+    let _ = app.emit("caption-progress", captions::TranscribeProgress { percent: 0.0, latest: "Loading the caption engine…".into() });
+    let c = Arc::new(captions::load_model(&mp).map_err(|e| e.to_string())?);
+    *w = Some((model.to_string(), c.clone()));
+    Ok(c)
+}
+
+/// How loud a file is along its length, `per_sec` values a second, for drawing its sound.
+#[tauri::command]
+pub async fn sound_levels(path: String, per_sec: u32) -> Result<Vec<f32>, String> {
+    blocking(move || {
+        let t = tools()?;
+        let n = (8000 / per_sec.clamp(1, 100)) as usize;
+        let (mut out, mut top, mut k) = (Vec::new(), 0f32, 0usize);
+        media_core::ffmpeg::stream_audio(&t, Path::new(&path), 8000, None, None, |c| {
+            for x in c {
+                top = top.max(x.abs());
+                k += 1;
+                if k == n {
+                    out.push((top * 1000.0).round() / 1000.0);
+                    (top, k) = (0.0, 0);
+                }
+            }
+        })
+        .map_err(|e| e.to_string())?;
+        Ok(out)
+    })
+    .await
+}
+
+/// Listen to the sound of a cut (all the stretches given, on the scene's own clock).
+#[tauri::command]
+pub async fn cut_transcribe(app: AppHandle, state: VSt<'_>, scene: media_core::multicam::Scene, main: usize, parts: Vec<(f64, f64)>, model: String, language: String, translate: bool) -> Result<Transcript, String> {
+    state.cancel.store(false, Ordering::Relaxed);
+    let cancel = state.cancel.clone();
+    let st = Arc::clone(&state);
+    let dir = models_dir(&app)?;
+    blocking(move || {
+        let t = tools()?;
+        let ctx = engine(&app, &st, &dir, &model)?;
+        let total: f64 = parts.iter().map(|p| p.1 - p.0).sum::<f64>().max(0.1);
+        let (mut done, mut all, mut lang) = (0.0, Transcript { language: language.clone(), duration: total, words: vec![] }, language);
+        for (a, b) in parts {
+            let mut at = a;
+            while at < b - 0.2 {
+                let to = scene.next_edge(at).min(b);
+                if let (Some(i), true) = (scene.sound(main, at + 0.001), to - at > 0.4) {
+                    let s = &scene.sources[i];
+                    let r = captions::transcribe(&t, &ctx, Path::new(&s.path), Some((s.at(at), (to - at) * s.rate)), &TranscribeOptions { language: lang.clone(), translate }, &cancel, &mut |p| {
+                        let _ = app.emit("caption-progress", captions::TranscribeProgress { percent: (((done + (to - at) * p.percent as f64 / 100.0) / total) * 100.0) as f32, latest: p.latest });
+                    })
+                    .map_err(|e| e.to_string())?;
+                    if !r.words.is_empty() {
+                        // the language heard first counts for the rest: short stretches are easy to mistake
+                        lang = r.language.clone();
+                        all.language = r.language;
+                    }
+                    all.words.extend(r.words.into_iter().map(|w| captions::Word { start: at + w.start / s.rate, end: at + w.end / s.rate, ..w }));
+                }
+                done += to - at;
+                at = to;
+            }
+        }
+        Ok(all)
+    })
+    .await
+}
+
 #[tauri::command]
 pub async fn caption_transcribe(app: AppHandle, state: VSt<'_>, path: String, model: String, language: String, translate: bool) -> Result<Transcript, String> {
     state.cancel.store(false, Ordering::Relaxed);
@@ -221,28 +300,9 @@ pub async fn caption_transcribe(app: AppHandle, state: VSt<'_>, path: String, mo
     let dir = models_dir(&app)?;
     blocking(move || {
         let t = tools()?;
-        let mp = captions::model_path(&dir, &model).ok_or("unknown caption engine")?;
-        if !mp.exists() {
-            return Err("Download the caption engine first.".into());
-        }
-        let ctx = {
-            let mut w = st.whisper.lock().unwrap();
-            match &*w {
-                Some((id, c)) if *id == model => c.clone(),
-                _ => {
-                    let _ = app.emit("caption-progress", captions::TranscribeProgress { percent: 0.0, latest: "Loading the caption engine…".into() });
-                    let c = Arc::new(captions::load_model(&mp).map_err(|e| e.to_string())?);
-                    *w = Some((model.clone(), c.clone()));
-                    c
-                }
-            }
-        };
-        captions::transcribe(&t, &ctx, Path::new(&path), &TranscribeOptions { language, translate }, &cancel, &mut |p| {
+        let ctx = engine(&app, &st, &dir, &model)?;
+        captions::transcribe(&t, &ctx, Path::new(&path), None, &TranscribeOptions { language, translate }, &cancel, &mut |p| {
             let _ = app.emit("caption-progress", p);
-        })
-        .map(|mut r| {
-            r.words = captions::spread_crammed(&r.words);
-            r
         })
         .map_err(|e| e.to_string())
     })

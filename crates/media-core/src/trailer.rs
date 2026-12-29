@@ -470,7 +470,7 @@ mod tests {
     use super::*;
 
     fn say(text: &str, at: f64) -> Vec<Word> {
-        text.split(' ').enumerate().map(|(i, w)| Word { text: w.into(), start: at + i as f64 * 0.4, end: at + i as f64 * 0.4 + 0.35, prob: 0.9 }).collect()
+        text.split(' ').enumerate().map(|(i, w)| Word { text: w.into(), start: at + i as f64 * 0.4, end: at + i as f64 * 0.4 + 0.35, prob: 0.9, brk: 0, hold: None }).collect()
     }
 
     #[test]

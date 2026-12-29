@@ -21,6 +21,7 @@ CALLS = {}
 def engine(cmd, args):
     a = json.loads(args); CALLS.setdefault(cmd, []).append(a)
     if cmd == "cut_plan": return run("json", "plan", tmp(a))
+    if cmd == "cut_levels": return run("json", "levels", tmp(a))
     if cmd == "lower_layout": return run("json", "lower", tmp(a))
     if cmd == "cut_save_xml": run("json", "xml", tmp(a), V + "/ui_cut.xml"); return '"x"'
     if cmd == "cut_describe": return json.dumps(a["cuts"])
@@ -45,8 +46,9 @@ window.__TAURI_INTERNALS__={ transformCallback:(f)=>{const id=++cb;window['_'+id
   if(cmd==='plugin:dialog|open') return args.options.directory?'/v/out':'/v/wedding.xml';
   if(cmd==='plugin:dialog|save') return '/v/cut.xml';
   if(cmd==='cut_open_xml'){ if(!args.folder&&!window.asked){window.asked=1;return {scene:null,clips:2,missing:[]};} return {scene:%s,clips:2,missing:[]}; }
+  if(cmd==='caption_models') return [];
   if(cmd==='list_looks') return [{id:'natural',name:'Natural',description:''},{id:'warm',name:'Warm',description:''}];
-  if(['cut_plan','cut_describe','cut_draft','cut_save_xml','job_autocut','lower_layout'].includes(cmd)) return JSON.parse(await window.engine(cmd,JSON.stringify(args)));
+  if(['cut_plan','cut_levels','cut_describe','cut_draft','cut_save_xml','job_autocut','lower_layout'].includes(cmd)) return JSON.parse(await window.engine(cmd,JSON.stringify(args)));
   if(cmd==='edit_graded_frame'||cmd==='cut_graded_frame'||cmd==='catalog_load'||cmd==='preview_source') return null;
   if(cmd&&cmd.startsWith('plugin:event')) return 1;
   return [];
@@ -65,33 +67,42 @@ with sync_playwright() as p:
     errs = []; pg.on("pageerror", lambda e: errs.append(str(e)))
     pg.expose_function("engine", engine); pg.add_init_script(MOCK); pg.goto("http://localhost:4173/"); time.sleep(1.2)
     pg.get_by_role("button", name="Video", exact=True).or_(pg.get_by_role("tab", name="Video", exact=True)).or_(pg.get_by_role("radio", name="Video", exact=True)).first.click()
-    pg.get_by_role("tab", name="Auto cut").click(); pg.screenshot(path=V + "/c1.png")
+    pg.get_by_role("tab", name="Timeline").click(); pg.screenshot(path=V + "/c1.png")
     pg.get_by_role("button", name="Open a synced timeline").click(); pg.get_by_role("button", name="Choose the folder").click()
     pg.wait_for_selector(".ac-line"); time.sleep(1); pg.screenshot(path=V + "/c2.png")
-    pg.locator(".panel").get_by_role("button", name="Auto cut", exact=True).click(); pg.wait_for_selector(".ac-shot", timeout=60000); time.sleep(1)
-    n = pg.locator(".ac-shot").count(); ok("shots", n >= 5, n); ok("silence taken out", pg.locator(".ac-gone").count() == 1)
+    pg.locator(".panel").get_by_role("button", name="Auto cut", exact=True).click(); pg.wait_for_selector(".tml-picture .tml-item", timeout=60000); time.sleep(1)
+    shots = pg.locator(".tml-picture .tml-item"); gone = pg.locator(".tml-mark"); n = shots.count(); ok("shots", n >= 5, n); ok("silence taken out", gone.count() == 1)
     pg.locator(".ac-tag").evaluate("e=>e.style.display='none'")
-    # play and compare what is on screen with the player's own clock and plan
-    plan = json.loads(run("json", "plan", tmp(CALLS["cut_plan"][-1])))
+    plan = json.loads(run("json", "plan", tmp(CALLS["cut_plan"][-1]))); total = sum(c["end"] - c["start"] for c in plan["cuts"])
+    geo = lambda: pg.evaluate("(()=>{const l=document.querySelector('.tml-corner').getBoundingClientRect().right;const e=[...document.querySelectorAll('.tml-picture .tml-item')].map(x=>x.getBoundingClientRect());return {l,y:e[0].top+e[0].height/2,x:e.map(b=>[b.left,b.right])}})()")
+    def shared(u):
+        for c in plan["cuts"]:
+            if u < c["end"] - c["start"]: return c["start"] + u
+            u -= c["end"] - c["start"]
+        return plan["cuts"][-1]["end"]
+    g = geo(); pps = (g["x"][-1][1] - g["l"] + 1) / total
+    # play and compare what is on screen with the playhead and the plan
     pg.keyboard.press("Space"); seen = []; t0 = time.time()
     while time.time() - t0 < 50:
-        k = stamp(pg); h = pg.evaluate("(()=>{const a=document.querySelector('.ac-frame audio');return [a.currentTime,document.querySelector('.ac-frame').querySelectorAll('video')[0].classList.contains('front')?0:1,+getComputedStyle(document.querySelector('.ac-line .etl-head')).left.replace('px','')/document.querySelector('.ac-line').clientWidth*61]})()")
-        seen.append((k / 25, h[0], h[2])); time.sleep(.25)
-        if h[2] > 45: break
-    lag = [abs(s[0] - s[2]) for s in seen]; good = np.mean([l < .35 for l in lag]); ok("picture follows the sound", good > .9, f"{good:.2f} of {len(lag)} looks, median {np.median(lag)*1000:.0f} ms, worst {max(lag):.2f}s")
-    cams = [("A" if any(abs(0) == 0 and c["start"] <= s[2] < c["end"] and c["camera"] == 0 for c in plan["cuts"]) else "B") for s in seen]; ok("both cameras shown while playing", len(set(cams)) == 2)
-    ok("jumps over the silence", not any(29.5 < s[2] < 31.5 for s in seen))
+        k = stamp(pg); u = pg.evaluate("new DOMMatrix(getComputedStyle(document.querySelector('.tml-head')).transform).m41") / pps
+        seen.append((k / 25, shared(u))); time.sleep(.25)
+        if seen[-1][1] > 45: break
+    lag = [abs(s[0] - s[1]) for s in seen]; good = np.mean([l < .35 for l in lag]); ok("picture follows the playhead", good > .9, f"{good:.2f} of {len(lag)} looks, median {np.median(lag)*1000:.0f} ms, worst {max(lag):.2f}s")
+    cams = [next(c["camera"] for c in plan["cuts"] if s[1] <= c["end"]) for s in seen]; ok("both cameras shown while playing", len(set(cams)) == 2)
+    ok("jumps over the silence", not any(29.5 < s[1] < 31.5 for s in seen))
     pg.keyboard.press("Space"); time.sleep(.6); pg.screenshot(path=V + "/c3.png")
-    # change one shot, undo, take one out, put the silence back
-    line = pg.locator(".ac-line"); bb = line.bounding_box(); click = lambda t: (pg.mouse.click(bb["x"] + bb["width"] * t / 61, bb["y"] + 20), time.sleep(.3))
-    click(20); pg.locator(".ac-edit").get_by_role("button", name="2. ").click(); time.sleep(.3); s2 = pg.evaluate("[...document.querySelectorAll('.ac-shot')].map(e=>e.title)"); ok("camera changed on one shot", len(s2) == n)
-    pg.get_by_role("button", name="Undo").click(); time.sleep(.2)
-    click(40); pg.get_by_role("button", name="Take out this shot").click(); time.sleep(.3); ok("shot taken out", pg.locator(".ac-shot").count() == n - 1 and pg.locator(".ac-gone").count() == 2)
-    click(30.5); ok("says why", "Long silence" in pg.locator(".ac-edit").inner_text()); pg.get_by_role("button", name="Put it back").click(); time.sleep(.3); ok("put back", pg.locator(".ac-gone").count() == 1)
-    # a name
-    click(2); pg.get_by_role("button", name="Add a name").click(); pg.get_by_label("Name", exact=True).fill("Pastor Smith Ɔsɛe"); pg.get_by_label("Title", exact=True).fill("Prophetic Prayer Network")
+    def shot(i): g = geo(); pg.mouse.click((g["x"][i][0] + g["x"][i][1]) / 2, g["y"]); time.sleep(.3)
+    colour = lambda i: shots.nth(i).evaluate("e=>e.style.background")
+    shot(1); c0 = colour(1); other = "1. " if plan["cuts"][1]["camera"] == 1 else "2. "; pg.locator(".ac-edit").get_by_role("button", name=other).click(); time.sleep(.3); ok("camera changed on one shot", colour(1) != c0 and shots.count() == n)
+    pg.get_by_role("button", name="Undo").click(); time.sleep(.3); ok("undo", colour(1) == c0)
+    # pull the moment of a switch: the next shot gives way, the length stays
+    i = next(i for i in range(n - 1) if abs(plan["cuts"][i]["end"] - plan["cuts"][i + 1]["start"]) < .001); g = geo(); x = g["x"][i][1] - 3; pg.keyboard.down("Alt"); pg.mouse.move(x, g["y"]); pg.mouse.down(); pg.mouse.move(x - 5, g["y"]); pg.mouse.move(x - 9, g["y"]); pg.mouse.up(); pg.keyboard.up("Alt"); time.sleep(.4); h = geo()
+    ok("switch moved", -11 < h["x"][i][1] - g["x"][i][1] < -7 and abs(h["x"][i + 1][0] - g["x"][i + 1][0] + 9) < 2 and abs(h["x"][-1][1] - g["x"][-1][1]) < 1); pg.get_by_role("button", name="Undo").click(); time.sleep(.3)
+    shot(n - 2); pg.get_by_role("button", name="Take out this shot").click(); time.sleep(.3); ok("shot taken out", shots.count() == n - 1 and gone.count() == 2)
+    gone.first.click(); time.sleep(.3); ok("says why", "Long silence" in pg.locator(".ac-edit").inner_text()); pg.get_by_role("button", name="Put it back").click(); time.sleep(.3); ok("put back", gone.count() == 1)
+    pg.get_by_role("slider", name="Position in the video").click(position={"x": 90, "y": 10}); time.sleep(.3)
+    pg.get_by_role("button", name="Add a name").click(); pg.locator(".panel").get_by_label("Name", exact=True).fill("Pastor Smith Ɔsɛe"); pg.get_by_label("Title", exact=True).fill("Prophetic Prayer Network")
     pg.get_by_role("button", name=re.compile("Comes in at")).click(); time.sleep(1.2); pg.screenshot(path=V + "/c4.png"); ok("name on screen", pg.locator(".ac-frame .lower text").count() == 2)
-    prev = pg.evaluate("(()=>{const f=document.querySelector('.ac-frame').getBoundingClientRect();return [...document.querySelectorAll('.ac-frame .lower g > text')].map(t=>{const b=t.getBoundingClientRect();return [(b.left-f.left)/f.width,(b.right-f.left)/f.width]})})()")
     pg.get_by_role("button", name="See tall").click(); time.sleep(1); pg.screenshot(path=V + "/c5.png"); pg.get_by_role("button", name="See wide").click()
     pg.get_by_role("button", name="Export cut for").click(); time.sleep(1); ok("cut timeline saved", os.path.exists("ui_cut.xml"))
     pg.get_by_role("button", name="Export video…").click(); t0 = time.time()

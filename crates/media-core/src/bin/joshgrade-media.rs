@@ -72,7 +72,7 @@ fn main() {
             let video = PathBuf::from(&args[2]);
             let lang = flag("--lang").unwrap_or("auto".into());
             let t = std::time::Instant::now();
-            let tr = captions::transcribe(&tools, &ctx, &video, &captions::TranscribeOptions { language: lang, translate: false }, &cancel, &mut |p| eprintln!("  {:.0}% {}", p.percent, p.latest)).unwrap();
+            let tr = captions::transcribe(&tools, &ctx, &video, None, &captions::TranscribeOptions { language: lang, translate: false }, &cancel, &mut |p| eprintln!("  {:.0}% {}", p.percent, p.latest)).unwrap();
             eprintln!("transcribed {:.1}s of audio in {:.1}s, language {}", tr.duration, t.elapsed().as_secs_f32(), tr.language);
             if let Some(j) = flag("--json") {
                 std::fs::write(&j, serde_json::to_string(&tr).unwrap()).unwrap();

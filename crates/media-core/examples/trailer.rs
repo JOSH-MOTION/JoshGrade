@@ -22,7 +22,7 @@ fn main() {
         // burn VIDEO WORDS.json TEMPLATE FONTS_DIR OUT_DIR
         let w: Vec<Word> = serde_json::from_str(&std::fs::read_to_string(&a[3]).unwrap()).unwrap();
         let st = media_core::templates::layout(media_core::templates::template(&a[4]).unwrap(), 1920, 1080, 1.0);
-        let cues = media_core::captions::build_cues(&w, &st);
+        let cues = media_core::captions::build_cues(&media_core::captions::spread_crammed(&w), &st);
         let style = media_core::captions::TemplateStyle { template: a[4].clone(), scale: 1.0, position: String::new() };
         println!("{:?}", media_core::captions::burn_template(&t, Path::new(&a[2]), &cues, &style, Some(Path::new(&a[5])), Path::new(&a[6])));
     } else if a[1] == "proxy" {
@@ -32,12 +32,19 @@ fn main() {
         // transcribe MODEL.bin FILE LANGUAGE
         let ctx = media_core::captions::load_model(Path::new(&a[2])).unwrap();
         let o = media_core::captions::TranscribeOptions { language: a[4].clone(), translate: false };
-        let r = media_core::captions::transcribe(&t, &ctx, Path::new(&a[3]), &o, &Default::default(), &mut |_| {}).unwrap();
+        let r = media_core::captions::transcribe(&t, &ctx, Path::new(&a[3]), None, &o, &Default::default(), &mut |_| {}).unwrap();
         println!("{}", serde_json::to_string(&r.words).unwrap());
     } else if a[1] == "cues" {
+        // cues WORDS.json TEMPLATE [WIDTH HEIGHT SCALE LINES WORDS_AT_ONCE], as the app does it
         let w: Vec<Word> = serde_json::from_str(&std::fs::read_to_string(&a[2]).unwrap()).unwrap();
-        let st = media_core::templates::layout(media_core::templates::template(&a[3]).unwrap(), 1920, 1080, 1.0);
+        let n = |i: usize, d: f32| a.get(i).and_then(|v| v.parse().ok()).unwrap_or(d);
+        let mut st = media_core::templates::layout(media_core::templates::template(&a[3]).unwrap(), n(4, 1920.0) as u32, n(5, 1080.0) as u32, n(6, 1.0));
+        if n(7, 0.0) > 0.0 { st.max_lines = n(7, 0.0) as usize; }
+        if n(8, 0.0) > 0.0 { st.max_words = n(8, 0.0) as usize; }
         println!("{}", serde_json::to_string(&media_core::captions::build_cues(&w, &st)).unwrap());
+    } else if a[1] == "spread" {
+        let w: Vec<Word> = serde_json::from_str(&std::fs::read_to_string(&a[2]).unwrap()).unwrap();
+        println!("{}", serde_json::to_string(&media_core::captions::spread_crammed(&w)).unwrap());
     } else if a[1] == "templates" {
         println!("{}", serde_json::to_string(media_core::templates::TEMPLATES).unwrap());
     } else {
