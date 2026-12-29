@@ -140,15 +140,15 @@ Exports run in the background: saving synced videos, burning captions and edit e
 
 ## Install
 
-**Easiest (builds it on your Mac):** open Terminal, paste this line and press Return:
+**Easiest:** open Terminal, paste this line and press Return:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/JOSH-MOTION/JoshGrade/main/install-mac.sh | bash
 ```
 
-It installs what's needed (Apple developer tools, Rust, Node.js, ffmpeg, cmake), builds JoshGrade and puts it in Applications. Run the same line again any time to update.
+It downloads the finished app (about 126 MB) and puts it in Applications. Run the same line again any time to update; your edits stay. To build it from the source yourself instead, run `build-mac-from-source.sh`.
 
-**Download instead:** once GitHub Actions is enabled on this account, every update also builds a ready-made .dmg:
+**Or by hand:**
 
 1. Go to the [Releases page](https://github.com/JOSH-MOTION/JoshGrade/releases/latest) and download **JoshGrade_…_universal.dmg**. It runs on Apple Silicon and Intel Macs.
 2. Open the .dmg and drag **JoshGrade** into **Applications**.
