@@ -10,6 +10,7 @@
 //!
 //! Nothing is thrown away: removed parts are listed with the reason and can be put back.
 
+use crate::tone;
 use crate::fx::{self, Op};
 use crate::edit::{filter_path, run_with_progress, video_codec, voice_chain, LOUDNESS};
 use crate::ffmpeg::{self, MediaInfo, Tools};
@@ -1286,32 +1287,37 @@ impl<'a> Shown<'a> {
     }
     /// Adds the input to the command and gives its filters, ending in `[out];`.
     #[allow(clippy::too_many_arguments)]
-    fn graph(&self, cmd: &mut std::process::Command, inputs: &mut usize, (w, h): (u32, u32), fps: f64, fps_s: &str, secs: f64, at: &fx::At, work: &Path, tag: &str, out: &str) -> Result<String, Error> {
+    fn graph(&self, tools: &Tools, cmd: &mut std::process::Command, inputs: &mut usize, (w, h): (u32, u32), fps: f64, fps_s: &str, secs: f64, at: &fx::At, work: &Path, tag: &str, out: &str) -> Result<String, Error> {
         let i = *inputs;
         *inputs += 1;
         let photo = fx::is_picture(self.path);
         let fit = fx::find(self.ops, "fit").is_some();
         let x = self.focus;
-        let size = if fit {
-            format!("scale={w}:{h}:force_original_aspect_ratio=decrease:flags=bicubic,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black")
-        } else {
-            format!("scale={w}:{h}:force_original_aspect_ratio=increase:flags=bicubic,crop={w}:{h}:'max(0,min(iw-ow,iw*{x:.4}-ow/2))':(ih-oh)/2")
+        // into one colour form, whatever the camera, phone or picture says
+        let size = |tools: &Tools| {
+            let c = tone::of(tools, Path::new(self.path));
+            if fit {
+                c.bring(&format!("{w}:{h}:force_original_aspect_ratio=decrease:flags=bicubic"), &format!("pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,"), self.lut.is_some())
+            } else {
+                c.bring(&format!("{w}:{h}:force_original_aspect_ratio=increase:flags=bicubic"), &format!("crop={w}:{h}:'max(0,min(iw-ow,iw*{x:.4}-ow/2))':(ih-oh)/2,setsar=1,"), self.lut.is_some())
+            }
         };
         let mut f = if self.path.is_empty() {
             cmd.args(["-f", "lavfi", "-t", &format!("{:.4}", secs + 0.5), "-i", &format!("color=c=black:s={w}x{h}:r={fps_s}")]);
-            "format=yuv420p,setsar=1".to_string()
+            format!("format=yuv420p,setsar=1,{}", tone::TAG)
         } else if photo {
             // the picture is made the right size once, then repeated
             cmd.arg("-i").arg(std::path::absolute(self.path)?);
-            format!("{size},setsar=1,format=yuv420p,loop=-1:1:0,setpts=N/({fps_s})/TB,fps={fps_s},trim=duration={:.4}", secs + 0.5)
+            format!("{},loop=-1:1:0,setpts=N/({fps_s})/TB,fps={fps_s},trim=duration={:.4}", size(tools)?, secs + 0.5)
         } else {
             // past the end of a file its last picture is held
             let from = if self.end > 0.3 { self.at.min(self.end - 0.2) } else { self.at }.max(0.0);
             cmd.args(["-ss", &format!("{from:.4}"), "-t", &format!("{:.4}", (secs + 0.5) * self.rate)]).arg("-i").arg(std::path::absolute(self.path)?);
-            format!("setpts=(PTS-STARTPTS)/{:.9},fps={fps_s},{size},setsar=1,format=yuv420p,tpad=stop_mode=clone:stop_duration={:.3}", self.rate, secs + 2.0)
+            format!("setpts=(PTS-STARTPTS)/{:.9},fps={fps_s},{},tpad=stop_mode=clone:stop_duration={:.3}", self.rate, size(tools)?, secs + 2.0)
         };
         if let Some(l) = self.lut {
-            f.push_str(&format!(",lut3d=file='{}':interp=tetrahedral,format=yuv420p", filter_path(l)));
+            f.push(',');
+            f.push_str(&tone::lut(l));
         }
         let mut g = format!("[{i}:v:0]{f}[{out}a];");
         let _ = fps;
@@ -1370,7 +1376,7 @@ fn pieces(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Path>,
             if let Some((a, b, o)) = over {
                 let off = (done - a) as f64 / fps;
                 let s = Shown { path: &o.path, at: o.from + off, rate: 1.0, end: o.info.duration, focus: 0.5, ops: &o.ops, lut: o.lut.as_deref() };
-                g.push_str(&s.graph(&mut cmd, &mut inputs, (w, h), fps, fps_s, secs, &fx::At { from: done - a, of: b - a, fps }, work, &format!("{k}_{part}"), "pic")?);
+                g.push_str(&s.graph(tools, &mut cmd, &mut inputs, (w, h), fps, fps_s, secs, &fx::At { from: done - a, of: b - a, fps }, work, &format!("{k}_{part}"), "pic")?);
             } else {
                 let lut = spec.luts.get(k).and_then(|l| l.as_deref());
                 // inside a transition the whole of it is made, and this piece taken out of it
@@ -1378,14 +1384,14 @@ fn pieces(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Path>,
                 let (t0, from, secs) = if inside { (c.start, 0, (trans.max(f0 + take)) as f64 / fps) } else { (t, f0, secs) };
                 let here = if inside { scene.shot(c.camera, t0 + 0.25 / fps).or(here) } else { here };
                 let s = here.map(|i| shown(scene, i, t0, c, lut)).unwrap_or(Shown::black(c.focus, &c.ops));
-                g.push_str(&s.graph(&mut cmd, &mut inputs, (w, h), fps, fps_s, secs, &fx::At { from, of: *n, fps }, work, &format!("{k}_{part}"), "now")?);
+                g.push_str(&s.graph(tools, &mut cmd, &mut inputs, (w, h), fps, fps_s, secs, &fx::At { from, of: *n, fps }, work, &format!("{k}_{part}"), "now")?);
                 if inside {
                     let kind = fx::transition(&c.into.as_ref().unwrap().kind);
                     // the shot before runs on underneath; before the first one there is black
                     let p = k.checked_sub(1).map(|k| &spec.cuts[k]);
                     let was = p.and_then(|p| Some(shown(scene, scene.shot(p.camera, p.end - 0.5 / fps)?, p.end, p, spec.luts.get(k - 1).and_then(|l| l.as_deref())))).unwrap_or(Shown::black(None, &[]));
                     let of = if k > 0 { nf[k - 1] } else { 1 };
-                    g.push_str(&was.graph(&mut cmd, &mut inputs, (w, h), fps, fps_s, trans as f64 / fps, &fx::At { from: of, of, fps }, work, &format!("{k}_{part}p"), "was")?);
+                    g.push_str(&was.graph(tools, &mut cmd, &mut inputs, (w, h), fps, fps_s, trans as f64 / fps, &fx::At { from: of, of, fps }, work, &format!("{k}_{part}p"), "was")?);
                     g.push_str(&format!("[was]trim=end_frame={trans},settb=AVTB,fps={fps_s}[wa];[now]settb=AVTB,fps={fps_s}[no];[wa][no]xfade=transition={kind}:duration={:.6}:offset=0,trim=start_frame={f0},setpts=PTS-STARTPTS,fps={fps_s},format=yuv420p[pic];", trans as f64 / fps));
                 } else {
                     g.push_str("[now]null[pic];");
@@ -1402,11 +1408,11 @@ fn pieces(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Path>,
                 // frames are counted in whole steps here (one tick = one frame), so nothing is rounded
                 vf.push(format!("fps={fps_s},setpts=PTS-STARTPTS+{done},ass=captions.ass:fontsdir='{}',setpts=PTS-STARTPTS,fps={fps_s}", filter_path(&fd.to_string_lossy())));
             }
-            vf.push("format=yuv420p".into());
+            vf.push(format!("format=yuv420p,{}", tone::TAG));
             g.push_str(&format!("[pic]{}[out]", vf.join(",")));
             cmd.current_dir(work).args(["-filter_complex", &g, "-map", "[out]", "-an", "-sn", "-dn", "-frames:v", &take.to_string()]).args(&codec);
             // every piece encoded the same way, so they join without re-encoding
-            cmd.args(["-pix_fmt", "yuv420p", "-bf", "0", "-video_track_timescale", "90000"]).arg(&name);
+            cmd.args(["-pix_fmt", "yuv420p", "-bf", "0", "-video_track_timescale", "90000"]).args(tone::LABEL).arg(&name);
             let base = done as f32 / all as f32;
             run_with_progress(cmd, take as f64 / fps, cancel, &mut |p| progress((base + p * take as f32 / all as f32) * 0.93))?;
             list.push_str(&format!("file '{name}'\n"));

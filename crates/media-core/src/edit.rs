@@ -176,12 +176,10 @@ pub fn export(
         for (k, s) in segs.iter().enumerate() {
             let (v, a) = (format!("v{i}_{k}"), format!("a{i}_{k}"));
             if info.has_video {
-                graph.push_str(&format!(
-                    "[sv{i}_{k}]trim=start={:.4}:end={:.4},setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps_str},format=yuv420p[{v}];",
-                    s.start, s.end
-                ));
+                let form = crate::tone::of(tools, Path::new(&c.path)).bring(&format!("{w}:{h}:force_original_aspect_ratio=decrease"), &format!("pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps_str},"), opts.lut.is_some())?;
+                graph.push_str(&format!("[sv{i}_{k}]trim=start={:.4}:end={:.4},setpts=PTS-STARTPTS,{form}[{v}];", s.start, s.end));
             } else {
-                graph.push_str(&format!("color=c=black:s={w}x{h}:r={fps_str}:d={:.4},format=yuv420p[{v}];", s.len()));
+                graph.push_str(&format!("color=c=black:s={w}x{h}:r={fps_str}:d={:.4},format=yuv420p,{}[{v}];", s.len(), crate::tone::TAG));
             }
             if info.has_audio {
                 // tiny fades so cuts never click
@@ -205,7 +203,7 @@ pub fn export(
     }
     graph.push_str(&format!("concat=n={}:v=1:a=1[cv][ca]", parts.len()));
     let vout = if let Some(l) = &opts.lut {
-        graph.push_str(&format!(";[cv]lut3d=file='{}':interp=tetrahedral,format=yuv420p[gv]", filter_path(l)));
+        graph.push_str(&format!(";[cv]{}[gv]", crate::tone::lut(l)));
         "[gv]"
     } else {
         "[cv]"
@@ -231,7 +229,7 @@ pub fn export(
     cmd.arg(if script_flag_new(tools) { "-/filter_complex" } else { "-filter_complex_script" }).arg(&tmp);
     cmd.args(["-map", vout, "-map", aout]);
     cmd.args(video_codec(tools, w, h, fps));
-    cmd.args(["-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"]);
+    cmd.args(["-pix_fmt", "yuv420p"]).args(crate::tone::LABEL).args(["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"]);
     cmd.arg(out);
     let r = run_with_progress(cmd, total, cancel, &mut progress);
     let _ = std::fs::remove_file(&tmp);
@@ -355,7 +353,7 @@ pub fn frame_rgb(tools: &Tools, input: &Path, t: f64, max_side: u32) -> Result<(
     let out = cmd
         .arg("-i")
         .arg(input)
-        .args(["-frames:v", "1", "-vf", &format!("scale={w}:{h}"), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        .args(["-frames:v", "1", "-vf", &format!("scale={w}:{h}{}", crate::tone::of(tools, input).read()), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
         .output()?;
     if out.stdout.len() < (w * h * 3) as usize {
         return Err(Error::Other(format!("couldn't read a frame from {}", ffmpeg::file_name(input))));
@@ -365,7 +363,8 @@ pub fn frame_rgb(tools: &Tools, input: &Path, t: f64, max_side: u32) -> Result<(
 
 /// One frame as a JPEG, through a .cube if given: the same colour path as an export.
 pub fn frame_jpeg(tools: &Tools, input: &Path, t: f64, width: u32, cube: Option<&Path>) -> Result<Vec<u8>, Error> {
-    let lut = cube.map(|c| format!(",format=yuv420p,lut3d=file='{}':interp=tetrahedral", filter_path(&c.to_string_lossy()))).unwrap_or_default();
+    let form = crate::tone::of(tools, input).bring(&format!("{width}:-2"), "", cube.is_some())?;
+    let lut = cube.map(|c| format!(",{}", crate::tone::lut(&c.to_string_lossy()))).unwrap_or_default();
     let mut cmd = tools.ffmpeg_cmd();
     if t > 0.0 {
         cmd.args(["-ss", &format!("{t:.3}")]);
@@ -373,7 +372,7 @@ pub fn frame_jpeg(tools: &Tools, input: &Path, t: f64, width: u32, cube: Option<
     let out = cmd
         .arg("-i")
         .arg(input)
-        .args(["-frames:v", "1", "-vf", &format!("scale={width}:-2{lut},format=yuvj420p"), "-c:v", "mjpeg", "-q:v", "3", "-f", "image2pipe", "-"])
+        .args(["-frames:v", "1", "-vf", &format!("{form}{lut},scale=in_color_matrix=bt709:in_range=tv:out_color_matrix=bt601:out_range=pc,format=yuvj420p"), "-c:v", "mjpeg", "-q:v", "3", "-f", "image2pipe", "-"])
         .output()?;
     if out.stdout.is_empty() {
         return Err(Error::Other(format!("couldn't read a frame from {}", ffmpeg::file_name(input))));
@@ -390,7 +389,7 @@ pub fn script_flag_new(tools: &Tools) -> bool {
     if ver.starts_with('N') {
         return true;
     }
-    let mut it = ver.split(['.', '-']).map(|x| x.parse::<u32>().unwrap_or(0));
+    let mut it = ver.trim_start_matches(['n', 'v']).split(['.', '-']).map(|x| x.parse::<u32>().unwrap_or(0));
     let (maj, min) = (it.next().unwrap_or(0), it.next().unwrap_or(0));
     maj > 7 || (maj == 7 && min >= 1)
 }

@@ -13,6 +13,7 @@ pub mod multicam;
 pub mod proxy;
 pub mod sync;
 pub mod templates;
+pub mod tone;
 pub mod trailer;
 
 #[derive(Debug, thiserror::Error)]

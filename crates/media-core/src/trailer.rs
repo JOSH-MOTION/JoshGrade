@@ -6,6 +6,7 @@
 //! what is said (promises, contrasts, repetition, direct address), how it is said (louder than
 //! the preacher's own average) and whether the line makes sense on its own.
 
+use crate::tone::{TAG, TO_RGB, TO_YUV};
 use crate::captions::{Cue, Word};
 use crate::edit::{filter_path, run_with_progress, video_codec, voice_chain, LOUDNESS};
 use crate::ffmpeg::{self, Tools};
@@ -334,13 +335,14 @@ pub fn render(tools: &Tools, spec: &Spec, fonts: Option<&Path>, out: &Path, canc
         cmd.args(["-ss", &format!("{a:.4}"), "-t", &format!("{d:.4}"), "-i"]).arg(&l.path);
         let x = l.focus.unwrap_or(0.5).clamp(0.0, 1.0);
         if info.has_video {
+            let form = crate::tone::of(tools, Path::new(&l.path)).bring(&format!("{w}:{h}:force_original_aspect_ratio=increase:flags=bicubic"), &format!("crop={w}:{h}:'max(0,min(iw-ow,iw*{x:.4}-ow/2))':(ih-oh)/2,setsar=1,fps={fps_s},"), spec.lut.is_some())?;
             let _ = write!(
                 g,
-                "[{i}:v:0]setpts=PTS-STARTPTS,scale={w}:{h}:force_original_aspect_ratio=increase:flags=bicubic,crop={w}:{h}:'max(0,min(iw-ow,iw*{x:.4}-ow/2))':(ih-oh)/2,setsar=1,fps={fps_s},format=yuv420p,tpad=stop_mode=clone:stop_duration=1,trim=duration={d:.4},setpts=PTS-STARTPTS,fade=t=in:st=0:d=0.10,fade=t=out:st={:.4}:d=0.12[v{i}];",
+                "[{i}:v:0]setpts=PTS-STARTPTS,{form},tpad=stop_mode=clone:stop_duration=1,trim=duration={d:.4},setpts=PTS-STARTPTS,fade=t=in:st=0:d=0.10,fade=t=out:st={:.4}:d=0.12[v{i}];",
                 (d - 0.12).max(0.0)
             );
         } else {
-            let _ = write!(g, "color=c=black:s={w}x{h}:r={fps_s}:d={d:.4},format=yuv420p,setsar=1[v{i}];");
+            let _ = write!(g, "color=c=black:s={w}x{h}:r={fps_s}:d={d:.4},format=yuv420p,setsar=1,{TAG}[v{i}];");
         }
         if info.has_audio {
             let _ = write!(
@@ -362,17 +364,17 @@ pub fn render(tools: &Tools, spec: &Spec, fonts: Option<&Path>, out: &Path, canc
     // picture: colour, then darker for the words
     let mut chain: Vec<String> = Vec::new();
     if let Some(l) = &spec.lut {
-        chain.push(format!("lut3d=file='{}':interp=tetrahedral,format=yuv420p", filter_path(l)));
+        chain.push(crate::tone::lut(l));
     }
     let dark = spec.darken.clamp(0.0, 0.8);
     if dark > 0.01 {
-        chain.push(format!("colorlevels=romax={0:.3}:gomax={0:.3}:bomax={0:.3},vignette=angle=PI/5,format=yuv420p", 1.0 - dark));
+        chain.push(format!("{TO_RGB},colorlevels=romax={0:.3}:gomax={0:.3}:bomax={0:.3},vignette=angle=PI/5,{TO_YUV}", 1.0 - dark));
     }
     chain.push("null".into());
     let _ = write!(g, "[bv]{}[pv];", chain.join(","));
     let mut v = "pv".to_string();
     if card {
-        let _ = write!(g, "color=c=black:s={w}x{h}:r={fps_s}:d={CARD},format=yuv420p,setsar=1[cv];anullsrc=r=48000:cl=stereo,aformat=sample_fmts=fltp,atrim=duration={CARD}[ca];[pv][ba][cv][ca]concat=n=2:v=1:a=1[fv][fa];");
+        let _ = write!(g, "color=c=black:s={w}x{h}:r={fps_s}:d={CARD},format=yuv420p,setsar=1,{TAG}[cv];anullsrc=r=48000:cl=stereo,aformat=sample_fmts=fltp,atrim=duration={CARD}[ca];[pv][ba][cv][ca]concat=n=2:v=1:a=1[fv][fa];");
         v = "fv".into();
     } else {
         g.push_str("[ba]anull[fa];");
@@ -392,14 +394,15 @@ pub fn render(tools: &Tools, spec: &Spec, fonts: Option<&Path>, out: &Path, canc
         cmd.arg("-i").arg(&o.path);
         let st = o.start.max(0.0);
         if o.blend == "screen" {
+            let read = crate::tone::of(tools, Path::new(&o.path)).read();
             let _ = write!(
                 g,
-                "color=c=black:s={w}x{h}:r={fps_s}:d={total:.4},format=gbrp[sb{k}];[{inputs}:v:0]scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},setsar=1,fps={fps_s},format=gbrp,setpts=PTS-STARTPTS+{st:.4}/TB[so{k}];[sb{k}][so{k}]overlay=eof_action=pass:format=gbrp,format=gbrp[sl{k}];[{v}]format=gbrp[sv{k}];[sv{k}][sl{k}]blend=all_mode=screen:shortest=1,format=yuv420p[ov{k}];"
+                "color=c=black:s={w}x{h}:r={fps_s}:d={total:.4},format=gbrp[sb{k}];[{inputs}:v:0]scale={w}:{h}:force_original_aspect_ratio=increase{read},format=gbrp,crop={w}:{h},setsar=1,fps={fps_s},setpts=PTS-STARTPTS+{st:.4}/TB[so{k}];[sb{k}][so{k}]overlay=eof_action=pass:format=gbrp,format=gbrp[sl{k}];[{v}]{TO_RGB}[sv{k}];[sv{k}][sl{k}]blend=all_mode=screen:shortest=1,{TO_YUV}[ov{k}];"
             );
         } else {
             let _ = write!(
                 g,
-                "[{inputs}:v:0]format=rgba,scale={w}:{h}:force_original_aspect_ratio=decrease,setsar=1,fps={fps_s},setpts=PTS-STARTPTS+{st:.4}/TB[so{k}];[{v}][so{k}]overlay=(W-w)/2:(H-h)/2:eof_action=pass,format=yuv420p[ov{k}];"
+                "[{inputs}:v:0]format=rgba,scale={w}:{h}:force_original_aspect_ratio=decrease:out_color_matrix=bt709:out_range=tv,format=yuva420p,{TAG},setsar=1,fps={fps_s},setpts=PTS-STARTPTS+{st:.4}/TB[so{k}];[{v}][so{k}]overlay=(W-w)/2:(H-h)/2:eof_action=pass,format=yuv420p[ov{k}];"
             );
         }
         v = format!("ov{k}");
@@ -429,7 +432,7 @@ pub fn render(tools: &Tools, spec: &Spec, fonts: Option<&Path>, out: &Path, canc
     if spec.bars && !spec.tall {
         let _ = write!(g, ",drawbox=y=0:h=ih*0.115:w=iw:color=black:t=fill,drawbox=y=ih*0.885:h=ih*0.115:w=iw:color=black:t=fill");
     }
-    let _ = write!(g, ",format=yuv420p[vout];");
+    let _ = write!(g, ",format=yuv420p,{TAG}[vout];");
 
     // sound: voice, music under it, one broadcast-style level at the end
     if let Some(m) = spec.music.as_ref().filter(|m| !m.is_empty()) {
@@ -456,7 +459,7 @@ pub fn render(tools: &Tools, spec: &Spec, fonts: Option<&Path>, out: &Path, canc
     } else {
         cmd.args(video_codec(tools, w, h, fps));
     }
-    cmd.args(["-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", if spec.draft { "128k" } else { "256k" }, "-ar", "48000", "-movflags", "+faststart"]).arg(&out_abs);
+    cmd.args(["-pix_fmt", "yuv420p"]).args(crate::tone::LABEL).args(["-c:a", "aac", "-b:a", if spec.draft { "128k" } else { "256k" }, "-ar", "48000", "-movflags", "+faststart"]).arg(&out_abs);
     let r = run_with_progress(cmd, total, cancel, progress);
     let _ = std::fs::remove_dir_all(&work);
     if r.is_err() {

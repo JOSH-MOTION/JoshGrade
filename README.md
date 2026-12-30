@@ -138,6 +138,8 @@ Switch to **Video › Auto captions**, add a video and press **Generate captions
 
 Keys: Space or J K L play, V choose, C cut, S split, M marker, I O mark in Source, `,` insert, `.` lay over, arrows one frame, Home and End, Delete, Cmd+Z undo, Cmd+S save, `` ` `` only the picture.
 
+iPhone and camera HDR clips are brought to normal colours in the export, so they look right everywhere.
+
 Sharpen, grain, telephone, echo and music that goes down under speech are only in the export and in *Preview a minute*.
 
 ## Video: edit
@@ -223,6 +225,7 @@ crates/media-core   video tools (Rust): audio sync, Whisper captions, ffmpeg exp
   export.rs         synced media files and Premiere/Resolve XML timelines
   multicam.rs       the Timeline: auto cut, layers, transitions, music, the Premiere folder
   fx.rs             effects and transitions
+  tone.rs           one colour form for every camera, phone, photo and logo; HDR to SDR
   hold.rs           see-through captions with every still picture stored once
 src-tauri           desktop app backend (Tauri 2)
 src                 desktop app interface (React + TypeScript)

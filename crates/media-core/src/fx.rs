@@ -2,7 +2,6 @@
 //! preview can draw the same way (they follow the CSS filter definitions), so what is seen while
 //! editing is what is exported.
 
-use crate::edit::filter_path;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::path::Path;
@@ -137,7 +136,7 @@ pub fn graph(ops: &[Op], (w, h): (u32, u32), at: &At, work: &Path, tag: &str, in
     if let Some(c) = cube(ops) {
         let name = format!("fx{tag}.cube");
         std::fs::write(work.join(&name), c)?;
-        f.push(format!("lut3d=file={name}:interp=tetrahedral,format=yuv420p"));
+        f.push(crate::tone::lut(&name));
     }
     if let Some(o) = find(ops, "blur").filter(|o| o.n(0, 0.0) > 0.0) {
         f.push(format!("gblur=sigma={:.3}:steps=2", o.n(0, 0.0) * hf));
@@ -154,7 +153,7 @@ pub fn graph(ops: &[Op], (w, h): (u32, u32), at: &At, work: &Path, tag: &str, in
         // the same soft dark ring as the preview, drawn once
         let name = format!("vig{tag}.png");
         vignette(&work.join(&name), w, h, o.n(0, 0.6), o.n(1, 0.45))?;
-        let _ = write!(out, "[{from}]{}null[{output}v];movie={name},format=rgba[{output}w];[{output}v][{output}w]overlay=eof_action=repeat:format=auto,format=yuv420p[{output}x];", f.drain(..).map(|x| x + ",").collect::<String>());
+        let _ = write!(out, "[{from}]{}null[{output}v];movie={name},format=rgba,scale=out_color_matrix=bt709:out_range=tv,format=yuva420p,{}[{output}w];[{output}v][{output}w]overlay=eof_action=repeat,format=yuv420p[{output}x];", f.drain(..).map(|x| x + ",").collect::<String>(), crate::tone::TAG);
         from = format!("{output}x");
     }
     if let Some(o) = find(ops, "bars") {
@@ -259,11 +258,6 @@ pub fn transition(kind: &str) -> &'static str {
 
 pub fn is_picture(p: &str) -> bool {
     matches!(Path::new(p).extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()).as_deref(), Some("jpg" | "jpeg" | "png" | "webp" | "bmp" | "tif" | "tiff"))
-}
-
-#[allow(dead_code)]
-pub(crate) fn lut_arg(p: &str) -> String {
-    format!("lut3d=file='{}':interp=tetrahedral,format=yuv420p", filter_path(p))
 }
 
 #[cfg(test)]
