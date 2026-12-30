@@ -1,0 +1,12 @@
+name: Check the captions file with QuickTime
+on:
+  push:
+    branches: [check-quicktime]
+jobs:
+  check:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: swiftc -O qt/check.swift -o /tmp/check 2>&1 | grep -v warning | head; /tmp/check qt/captions.mov
+      - run: qlmanage -t -s 800 -o /tmp qt/captions.mov; ls -la /tmp/*.png || true
