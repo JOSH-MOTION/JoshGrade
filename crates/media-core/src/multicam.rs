@@ -1580,8 +1580,9 @@ pub fn timeline_xml(scene: &Scene, spec: &RenderSpec, title: &str, clear: &[Medi
 }
 
 /// Captions or names alone on a see-through background, to lay over the video in Premiere Pro,
-/// DaVinci Resolve, Final Cut or CapCut. ProRes 4444, or PNG pictures in a .mov (`png`) for
-/// programs that show the first one on black.
+/// DaVinci Resolve, Final Cut or CapCut. ProRes 4444 with every picture stored once, or the
+/// plainest file there is, a PNG for every frame (`png`), for programs that show the first one
+/// on black.
 #[allow(clippy::too_many_arguments)]
 pub fn clear_video(tools: &Tools, ass: &str, (w, h): (u32, u32), fps_s: &str, frames: usize, png: bool, fonts: Option<&Path>, out: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<PathBuf, Error> {
     let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or(std::env::current_dir()?);
@@ -1599,20 +1600,25 @@ pub fn clear_video(tools: &Tools, ass: &str, (w, h): (u32, u32), fps_s: &str, fr
     // drawn once on black and once on white: the difference is exactly how see-through each point
     // is (the filter's own transparency is wrong for half-transparent boxes)
     let ass = format!("format=gbrp,ass=t.ass:fontsdir='{}'", filter_path(&fd.to_string_lossy()));
-    let src = |c: &str| format!("color=c={c}:s={w}x{h}:r={fps_s}");
+    let (num, den) = fps_s.split_once('/').and_then(|(a, b)| Some((a.parse::<u32>().ok()?, b.parse::<u32>().ok()?))).unwrap_or((fps_s.parse::<f64>().unwrap_or(25.0).round() as u32, 1));
+    let (num, den) = (num.max(1), den.max(1));
+    let src = |c: &str| format!("color=c={c}:s={w}x{h}:r={num}/{den},trim=end_frame={frames}");
+    // a picture that stays the same is made and stored once
+    let once = if png { "" } else { "mpdecimate=hi=0:lo=0:frac=0," };
     let vf = format!(
-        "{},{ass},split[b][b2];{},{ass}[w];[w][b2]blend=all_mode=difference,negate,extractplanes=g[a];[b]format=gbrap[c];[c][a]alphamerge,format=gbrap,unpremultiply=inplace=1,format={}[out]",
+        "{},{ass},{once}split[b][b2];{},{ass}[w];[b2][w]blend=all_mode=difference:shortest=1,negate,extractplanes=g[a];[b]format=gbrap[c];[c][a]alphamerge,format=gbrap,unpremultiply=inplace=1,format={}[out]",
         src("black"), src("white"), if png { "rgba" } else { "yuva444p10le" }
     );
-    cmd.current_dir(&work).args(["-y", "-filter_complex", &vf, "-map", "[out]", "-frames:v", &frames.to_string()]);
+    let scale = if num < 1000 { num * 1000 } else { num };
+    cmd.current_dir(&work).args(["-y", "-filter_complex", &vf, "-map", "[out]", "-video_track_timescale", &scale.to_string()]);
     if png {
         cmd.args(["-c:v", "png", "-pred", "up", "-compression_level", "4"]);
     } else {
-        cmd.args(["-c:v", "prores_ks", "-profile:v", "4444", "-alpha_bits", "16", "-qscale:v", "9", "-vendor", "apl0", "-pix_fmt", "yuva444p10le", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]);
+        cmd.args(["-fps_mode", "vfr", "-c:v", "prores_ks", "-profile:v", "4444", "-alpha_bits", "16", "-qscale:v", "9", "-vendor", "apl0", "-pix_fmt", "yuva444p10le", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]);
     }
     cmd.arg(if out.is_absolute() { out.to_path_buf() } else { std::env::current_dir()?.join(out) });
-    let fps = fps_s.split_once('/').and_then(|(a, b)| Some(a.parse::<f64>().ok()? / b.parse::<f64>().ok()?)).or(fps_s.parse().ok()).unwrap_or(25.0);
-    let r = run_with_progress(cmd, frames as f64 / fps, cancel, progress);
+    let r = run_with_progress(cmd, frames as f64 * den as f64 / num as f64, cancel, progress);
+    let r = r.and_then(|x| if png { Ok(x) } else { crate::hold::steady(out, frames, scale / num * den).map(|_| x).map_err(Error::from) });
     let _ = std::fs::remove_dir_all(&work);
     if r.is_err() {
         let _ = std::fs::remove_file(out);

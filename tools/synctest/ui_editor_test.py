@@ -19,7 +19,7 @@ def engine(cmd, args):
         return json.dumps("data:image/jpeg;base64," + base64.b64encode(r).decode())
     if cmd in ("job_premiere", "cut_save_xml"): SEEN[cmd] = json.loads(args.replace('"/v/', '"' + V + '/')); return "8"
     return eng4(cmd, args)
-MOCK = MOCK.replace("if(cmd==='plugin:dialog|open')", "if(cmd==='plugin:dialog|open'&&args.options.title.startsWith('Add clips')) return ['/v/broll.mp4','/v/photo.jpg','/v/music.mp3'];\n  if(cmd==='plugin:dialog|open')", 1).replace("if(['work_load',", "if(['project_media','clip_thumb','job_premiere','cut_save_xml','work_load',", 1)
+MOCK = MOCK.replace("if(cmd==='plugin:dialog|open')", "if(cmd==='plugin:dialog|open'&&args.options.title.startsWith('Add clips')) return ['/v/broll.mp4','/v/photo.jpg','/v/music.mp3'];\n  if(cmd==='plugin:dialog|open')", 1).replace("['job_caption_clear',", "['project_media','clip_thumb','job_premiere','cut_save_xml','job_caption_clear',", 1)
 with sync_playwright() as p:
     b = getattr(p, ENGINE).launch(); cx = b.new_context(viewport={"width": 1440, "height": 860}); pg = cx.new_page()
     time.sleep = lambda s: pg.wait_for_timeout(s * 1000)

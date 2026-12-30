@@ -39,12 +39,12 @@ with sync_playwright() as p:
     pg.get_by_label("Name", exact=True).fill("Prophet Mensah"); pg.keyboard.press("Control+s"); pg.wait_for_selector(".saved-note"); ok("Ctrl+S says Saved, and it is", pg.locator(".saved-note").inner_text() == "Saved" and "Prophet Mensah" in WORK["timeline"]); pg.screenshot(path=OUT + "/w1.png")
     ok("S after Ctrl did not split a shot", n("picture") == want[0])
     # play across the cut
-    go(5.5); time.sleep(.6); pg.evaluate("seeks=0"); pg.locator(".etl-tools:visible").get_by_role("button", name="Play", exact=True).click(); T = []
+    go(5.5); time.sleep(.6); pg.evaluate("seeks=0"); pg.locator(".program .etl-tools").get_by_role("button", name="Play", exact=True).click(); T = []
     for _ in range(35): time.sleep(.2); T.append(pg.evaluate("(()=>{const v=document.querySelector('.ac-frame video.front');return [v.currentTime,v.paused,v.muted]})()"))
     s = pg.evaluate("seeks"); t = [x[0] for x in T]; ok("plays over the cut", t[-1] > 14 and not any(9.4 < x < 13.7 for x in t), [round(x, 1) for x in t[::5]]); ok("no seeking while playing but the one that readies the next shot", s <= 1, s)
-    ok("one file, one player for picture and sound", pg.evaluate("!document.querySelector('.ac-frame audio').getAttribute('src')") and not any(x[2] for x in T)); pg.keyboard.press("Escape"); pg.locator(".etl-tools:visible").get_by_role("button", name="Pause", exact=True).click(); time.sleep(.5)
+    ok("one file, one player for picture and sound", pg.evaluate("!document.querySelector('.ac-frame audio').getAttribute('src')") and not any(x[2] for x in T)); pg.keyboard.press("Escape"); pg.locator(".program .etl-tools").get_by_role("button", name="Pause", exact=True).click(); time.sleep(.5)
     # colour
-    pg.get_by_role("button", name="Auto colour").click(); time.sleep(1); ok("colour once clicked", pg.evaluate("window.graded") >= 1); pg.screenshot(path=OUT + "/w2.png"); pos = pg.evaluate("document.querySelector('.ac-frame video.front').currentTime")
+    side("Colour"); pg.get_by_role("button", name="Auto colour").click(); time.sleep(1); ok("colour once clicked", pg.evaluate("window.graded") >= 1); pg.screenshot(path=OUT + "/w2.png"); pos = pg.evaluate("document.querySelector('.ac-frame video.front').currentTime")
     # Edit tab
     side("Edit"); add(); v = pg.locator(".edit-player video"); ok("edit plays", pg.evaluate("document.querySelector('.edit-player video').readyState") >= 1)
     pg.evaluate("document.querySelector('.edit-player video').currentTime=3"); time.sleep(.4); pg.get_by_role("button", name="Mark start (I)").click(); pg.evaluate("document.querySelector('.edit-player video').currentTime=8"); time.sleep(.4); pg.get_by_role("button", name="Mark end (O)").click(); pg.get_by_role("button", name="Cut this part out").click(); time.sleep(.3); kept = pg.locator(".etl-times").inner_text()
@@ -52,7 +52,7 @@ with sync_playwright() as p:
     # close the app and open it again
     side("Timeline"); time.sleep(1.2); pg.goto("http://localhost:4173/"); time.sleep(2.5)
     ok("opens where it was", (n("picture"), n("captions"), n("names")) == want and "Prophet Mensah" in pg.locator(".tml-names").inner_text(), (n("picture"), n("captions"), n("names")))
-    ok("same moment, colour still on", abs(pg.evaluate("document.querySelector('.ac-frame video.front').currentTime") - pos) < .1 and pg.get_by_role("button", name="Turn auto colour off").count() == 1)
+    side("Colour"); ok("same moment, colour still on", abs(pg.evaluate("document.querySelector('.ac-frame video.front').currentTime") - pos) < .1 and pg.get_by_role("button", name="Turn auto colour off").count() == 1)
     side("Edit"); time.sleep(.5); ok("edit back too", pg.locator(".etl-times").inner_text().split("Clip")[1] == kept.split("Clip")[1]); side("Auto captions"); time.sleep(1); ok("captions back too", n("captions") > 5)
     side("Timeline"); pg.get_by_role("button", name="Open another…").click(); time.sleep(.5); ok("closing offers it again", pg.get_by_role("button", name=re.compile("Continue")).count() == 1); pg.get_by_role("button", name=re.compile("Continue")).click(); time.sleep(1.5); ok("and it comes back", (n("picture"), n("captions"), n("names")) == want)
     # an hour of captions: how long the page is busy while 6 s of video play

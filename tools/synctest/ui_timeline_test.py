@@ -22,9 +22,9 @@ def engine(cmd, args):
     if cmd == "lower_layout": return cutrun("json", "lower", tmp(a))
     if cmd == "cut_describe": return json.dumps(a["cuts"])
     if cmd == "cut_transcribe": return json.dumps({"language": "en", "duration": 1, "words": words})
-    if cmd == "job_autocut": return "7"
+    if cmd in ("job_autocut", "job_caption_clear"): return "7"
     return base_engine(cmd, args)
-MOCK = MOCK.replace("if(['caption_cues'", "if(cmd==='sound_levels') return Array.from({length:900},(_,i)=>Math.abs(Math.sin(i/7))*.6);\n  if(cmd==='cut_graded_frame') return null;\n  if(cmd==='work_missing') return []; if(cmd==='preview_source') return {src:args.path,reason:null};\n  if(['work_load','work_save','cut_open_videos','cut_levels','cut_plan','lower_layout','cut_describe','cut_transcribe','job_autocut','caption_cues'")
+MOCK = MOCK.replace("if(['caption_cues'", "if(cmd==='sound_levels') return Array.from({length:900},(_,i)=>Math.abs(Math.sin(i/7))*.6);\n  if(cmd==='cut_graded_frame') return null;\n  if(cmd==='work_missing') return []; if(cmd==='preview_source') return {src:args.path,reason:null};\n  if(cmd==='plugin:dialog|save') return args.options.defaultPath; if(['job_caption_clear','work_load','work_save','cut_open_videos','cut_levels','cut_plan','lower_layout','cut_describe','cut_transcribe','job_autocut','caption_cues'")
 with sync_playwright() as p:
     b = getattr(p, ENGINE).launch(); cx = b.new_context(viewport={"width": 1440, "height": 860}); pg = cx.new_page()
     time.sleep = lambda s: pg.wait_for_timeout(s * 1000)  # so the engine can answer meanwhile
@@ -34,7 +34,8 @@ with sync_playwright() as p:
         pg.goto("http://localhost:4173/"); time.sleep(1.5)
         pg.get_by_role("button", name="Video", exact=True).or_(pg.get_by_role("tab", name="Video", exact=True)).or_(pg.get_by_role("radio", name="Video", exact=True)).first.click()
         pg.get_by_role("tab", name=tab).click(); time.sleep(.5)
-    design = lambda n: (pg.locator(".tpl-tile").filter(has=pg.locator(f'.tpl-name:text-is("{n}")')).first.click(), time.sleep(.9))
+    side = lambda n: pg.locator(".nle-side").count() and pg.locator(".nle-side").get_by_role("tab", name=n, exact=True).click()  # settings of the Timeline tab
+    design = lambda n: (side("Captions"), pg.locator(".tpl-tile").filter(has=pg.locator(f'.tpl-name:text-is("{n}")')).first.click(), time.sleep(.9))
     lst = lambda: pg.evaluate("[...document.querySelectorAll('.cue textarea')].map(e=>e.value.replace(/\\n/g,' '))")
     def items(row): return pg.evaluate("(r)=>{const h=document.querySelector('.tml-corner').getBoundingClientRect().right;return [...document.querySelectorAll('.tml-'+r+' .tml-item')].map(e=>{const b=e.getBoundingClientRect();return {id:+e.dataset.id,text:e.innerText.trim(),x:b.left,r:b.right,y:b.top+b.height/2,w:b.width}})}", row)
     def pull(i, dx, edge="move"):
@@ -62,6 +63,8 @@ with sync_playwright() as p:
     before = lst(); time.sleep(1.2)
     # close and open again
     CALL = len(SEEN); enter("Auto captions"); pg.locator("button:visible", has_text=re.compile("Add videos")).first.click(); pg.wait_for_selector(".tml-captions .tml-item", timeout=9000); time.sleep(.8); design("Box"); ok("remembered after closing", lst() == before, (lst()[:3], before[:3]))
+    # captions alone, for Premiere
+    pg.get_by_role("button", name="Captions for Premiere…").click(); time.sleep(.6); cl = SEEN.get("job_caption_clear") or {}; ok("captions for Premiere", cl.get("dest", "").endswith(".mov") and cl["captions"]["template"] == "box" and "Kwame" in json.dumps(cl["captions"]["cues"]) and cl["png"] is False, str(cl)[:200])
     # on to the Timeline
     pg.get_by_role("button", name="Keep editing in the Timeline").click(); pg.wait_for_selector(".tml-picture .tml-item", timeout=9000); time.sleep(1.5); pg.screenshot(path=OUT + "/t3.png")
     c0 = items("captions"); ok("captions came along", len(c0) >= len(before) - 1 and "Kwame" in " ".join(i["text"] for i in c0), len(c0)); ok("one shot to start with", len(items("picture")) == 1)
@@ -73,10 +76,10 @@ with sync_playwright() as p:
     pg.locator(".tml-mark").first.click(); time.sleep(.3); pg.get_by_role("button", name="Put it back").click(); time.sleep(1.2); ok("put back, words too", "cross over" in " ".join(i["text"] for i in items("captions")))
     pg.get_by_role("button", name="Undo").click(); time.sleep(1.2); ok("undone", len(items("picture")) == 2)
     # name on the timeline
-    row = pg.locator(".tml-names").bounding_box(); pg.mouse.dblclick(left + 40, row["y"] + 12); time.sleep(.4); pg.get_by_label("Name", exact=True).fill("Pastor Smith"); time.sleep(.4); nm = items("names")[0]; pull(nm, 30); ok("name dragged", 24 < items("names")[0]["x"] - nm["x"] < 36)
+    row = pg.locator(".tml-names").bounding_box(); pg.mouse.dblclick(left + 40, row["y"] + 12); time.sleep(.4); pg.keyboard.type("Pastor Smith"); time.sleep(.4); nm = items("names")[0]; pull(nm, 30); ok("name dragged", 24 < items("names")[0]["x"] - nm["x"] < 36)
     m = find("captions", "leadership"); pull(m, 20); m3 = find("captions", "leadership"); design("Classic"); m4 = find("captions", "leadership"); ok("moved here, kept in another design", 15 < m3["x"] - m["x"] < 25 and abs(m4["x"] - m3["x"]) < 2, (m["x"], m3["x"], m4["x"]))
     pg.keyboard.press("Space"); time.sleep(3); ok("plays", pg.evaluate("[...document.querySelectorAll('.ac-frame video')].some(v=>!v.paused&&v.currentTime>0)")); pg.keyboard.press("Space"); time.sleep(.4); pg.screenshot(path=OUT + "/t5.png")
-    pg.get_by_label("Tall 9:16").check(); pg.get_by_role("button", name="Export video…").click(); time.sleep(3); pg.screenshot(path=OUT + "/t6.png"); job = SEEN["job_autocut"]
+    side("Export"); pg.get_by_label("Tall 9:16").check(); pg.get_by_role("button", name="Export video…").click(); time.sleep(3); pg.screenshot(path=OUT + "/t6.png"); job = SEEN["job_autocut"]
     cp = job["spec"]["captions"]; tc = job["shape"]["tall_captions"]; ok("tall has its own captions", tc and max(len(l) for c in tc["cues"] for l in c["text"].split("\n")) <= max(len(l) for c in cp["cues"] for l in c["text"].split("\n")))
     out = OUT + "/tl.mp4"; cutrun("json", "render", tmp({"scene": job["scene"], "spec": {**job["spec"], "draft": True}}), out, FONTS); cutrun("json", "render", tmp({"scene": job["scene"], "spec": {**job["spec"], "draft": True, "captions": None}}), OUT + "/tl0.mp4", FONTS)
     fr = lambda f: np.frombuffer(subprocess.check_output(["ffmpeg", "-v", "error", "-i", f, "-vf", "fps=25,scale=480:270,format=gray", "-f", "rawvideo", "-"]), np.uint8).reshape(-1, 270, 480).astype(int)

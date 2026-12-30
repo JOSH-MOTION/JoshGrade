@@ -16,7 +16,7 @@ const next = () => {
   busy = true;
   invoke<string>("clip_thumb", { path: q.path, time: q.time })
     .then((u) => {
-      if (!u) return void bad.add(q.key);
+      if (!u?.startsWith("data:")) return void bad.add(q.key);
       if (have.size > 600) have.delete(have.keys().next().value!);
       have.set(q.key, u);
       waiting.get(q.key)?.forEach((f) => f());

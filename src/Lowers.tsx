@@ -69,7 +69,7 @@ export function LowerList({ list, set, now, clock, show }: {
       {list.map((l) => (
         <div key={l.id} className="lw-item">
           <div className="lw-top">
-            <input type="text" value={l.name} placeholder="Name" aria-label="Name" onChange={(e) => edit(l.id, { name: e.target.value })} />
+            <input type="text" value={l.name} placeholder="Name" aria-label="Name" autoFocus={!l.name} onChange={(e) => edit(l.id, { name: e.target.value })} />
             <button className="link" aria-label={`Remove ${l.name || "name"}`} onClick={() => set(list.filter((x) => x.id !== l.id))}>×</button>
           </div>
           <input type="text" value={l.role} placeholder="Title or church (optional)" aria-label="Title" onChange={(e) => edit(l.id, { role: e.target.value })} />

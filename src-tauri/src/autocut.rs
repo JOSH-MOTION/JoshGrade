@@ -488,7 +488,7 @@ pub fn job_autocut(app: AppHandle, state: CSt<'_>, scene: Scene, spec: RenderSpe
     let mut spec = spec;
     let watched = seen(&state, &scene);
     multicam::describe(&scene, &watched, &mut spec.cuts);
-    jobs::start(&app, "autocut", format!("Auto cut – {name}"), move |ctx| {
+    jobs::start(&app, "autocut", format!("Video – {name}"), move |ctx| {
         let t = tools()?;
         let _luts = luts(&t, &scene, &watched, &mut spec, &grade, &ctx.cancel, &mut |p| ctx.progress(p as f32 * 0.05, Some("Matching the colour of each camera…".into())))?;
         let kinds: Vec<bool> = [(shape.wide, false), (shape.tall, true)].into_iter().filter(|k| k.0).map(|k| k.1).collect();

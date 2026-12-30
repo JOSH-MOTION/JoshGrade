@@ -122,7 +122,23 @@ Switch to **Video › Auto captions**, add a video and press **Generate captions
 - Effects follow the word timings, so highlights land exactly on each word. Line length adapts to the video's shape (vertical or landscape), and size, position, lines and words-at-a-time can be changed.
 - Fonts are bundled (open licences: Montserrat, Anton, Bangers, Bebas Neue, Great Vibes, Permanent Marker, Space Mono, DM Serif Display, Poppins), so templates look the same on every Mac.
 - Edit any caption's text in the list; click a time to play from there.
-- **Save**: SRT (Premiere, CapCut, YouTube, Facebook), WebVTT, plain transcript; **Burn captions into the video** (H.264 MP4 for Instagram/TikTok/WhatsApp) or **Add as a caption track** (switchable, instant).
+- **Captions for Premiere**: the captions with their design and movement on a see-through video (ProRes 4444), to put on the track above your clip in Premiere, Resolve or Final Cut. The text is saved beside it as SRT. If a program shows them on black, tick *PNG video* and save again.
+- **Save**: SRT (CapCut, YouTube, Facebook, or to restyle in Premiere), WebVTT, plain transcript; **Burn captions into the video** (H.264 MP4 for Instagram/TikTok/WhatsApp) or **Add as a caption track** (switchable, instant).
+
+## Video: Timeline
+
+**Video › Timeline** is the full editor: open one video, or a synced timeline (XML) with several cameras.
+
+- **Project** (bottom left) holds your clips, pictures and music. Add files with the button or drop them in. Double-click one to open it in **Source**, mark the part you want (I and O), then insert it (`,`) or lay it over the video (`.`). Or drag it straight onto the timeline.
+- **Program** (top middle) shows the edit. **Effect controls** (beside Source) has size, position, turn, volume and the settings of each effect on the chosen clip.
+- **Effects** (beside Project): transitions, colour, movement, blur and texture, frame and fades, sound. Drag one onto a clip, or choose a clip and double-click the effect. *Copy* and *Use on all* carry them to other clips.
+- **Timeline**: names, captions, a picture layer, the video or cameras, sound and music. Drag a clip to move it, pull its edges, split with the cutting tool. The eye and speaker switch a track off.
+- **Auto cut** (under Cut) takes out covered lenses, lost focus, bumps, empty shots and long silences, and switches between synced cameras. Everything it takes out can be put back.
+- **Export**: the finished video (wide, and tall following the face), or **Make a Premiere folder**: a timeline to import, with the clips, music, names and captions already in place. Effects, transitions and auto colour are not carried over to Premiere; export the video if you need those.
+
+Keys: Space or J K L play, V choose, C cut, S split, M marker, I O mark in Source, `,` insert, `.` lay over, arrows one frame, Home and End, Delete, Cmd+Z undo, Cmd+S save, `` ` `` only the picture.
+
+Sharpen, grain, telephone, echo and music that goes down under speech are only in the export and in *Preview a minute*.
 
 ## Video: edit
 
@@ -205,6 +221,9 @@ crates/media-core   video tools (Rust): audio sync, Whisper captions, ffmpeg exp
   captions.rs       Whisper transcription, word timing, caption layout, SRT/VTT, burn-in
   templates.rs      caption templates → animated ASS subtitles (libass)
   export.rs         synced media files and Premiere/Resolve XML timelines
+  multicam.rs       the Timeline: auto cut, layers, transitions, music, the Premiere folder
+  fx.rs             effects and transitions
+  hold.rs           see-through captions with every still picture stored once
 src-tauri           desktop app backend (Tauri 2)
 src                 desktop app interface (React + TypeScript)
 ```

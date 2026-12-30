@@ -518,13 +518,15 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
     await saveNow();
     setOpen(null);
   };
+  const playingNow = useRef(false);
+  playingNow.current = playing;
   const load = (v: HTMLVideoElement | HTMLAudioElement, p: string, time: number) => {
     const u = playUrl(p);
     if (v.dataset.url !== u) {
       v.dataset.url = u;
       v.dataset.path = p;
       give(v, u, time);
-    } else if (Math.abs(v.currentTime - time) > 0.01) to(v, time);
+    } else if (Math.abs(v.currentTime - time) > (playingNow.current ? 0.04 : 0.01)) to(v, time); // paused: exactly this frame
   };
   /** Put a file (video or picture) into a layer. */
   const place = (v: HTMLVideoElement, p: string, time: number) => {
@@ -1404,7 +1406,7 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
             </div>
           </div>
         </main>
-        <section className="panel" aria-label="Timeline"><div className="group"><h2>How it works</h2><ol className="howto"><li>Open one video, or a synced timeline with your cameras.</li><li>Press <strong>Auto cut</strong>, or cut it yourself.</li><li>Press <strong>Generate captions</strong> and choose a design.</li><li>Drag anything on the timeline to move it, or pull its edges.</li><li>Export the video.</li></ol></div></section>
+        <section className="panel" aria-label="Timeline"><div className="group"><h2>How it works</h2><ol className="howto"><li>Open one video, or a synced timeline with your cameras.</li><li>Press <strong>Auto cut</strong>, or cut it yourself.</li><li>Add clips, pictures and music under Project, and drag them onto the timeline.</li><li>Drag effects and transitions onto your clips.</li><li>Press <strong>Generate captions</strong> and choose a design.</li><li>Export the video, or a folder that opens in Premiere Pro.</li></ol></div></section>
       </>
     );
 
@@ -1617,7 +1619,7 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
                   <h2>Continue in Premiere Pro</h2>
                   <button className="wide" disabled={!cuts.length} onClick={toPremiere}>Make a Premiere folder…</button>
                   <p className="save-hint">A timeline with your clips, music, captions and names already in place. The captions keep their design: they are a see-through video on their own track. The text is there too, as SRT.</p>
-                  <label className="check"><input type="checkbox" checked={png} onChange={(e) => setPng(e.target.checked)} /> Captions as PNG video</label>
+                  <label className="check"><input type="checkbox" checked={png} onChange={(e) => setPng(e.target.checked)} /> PNG video (bigger files)</label>
                   <p className="save-hint">Tick this only if Premiere shows the captions on black. Effects, transitions and auto colour stay in JoshGrade: export the video if you need those.</p>
                   <div className="btn-row">
                     <button disabled={!cues.length} onClick={exportSrt}>Captions (SRT)…</button>
@@ -1702,7 +1704,7 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
                     </>
                   ) : pickedCue !== null || pick?.row === "captions" ? (
                     <>
-                      {pickedCue !== null && <input className="tml-text" type="text" aria-label="Caption text" value={cues[pickedCue].text.replace(/\n/g, " ")} onChange={(e) => caps.text(pickedCue, e.target.value)} />}
+                      {pickedCue !== null && <input key={pickedCue} className="tml-text" type="text" aria-label="Caption text" autoFocus={cues[pickedCue].text === "New caption"} onFocus={(e) => e.target.value === "New caption" && e.target.select()} value={cues[pickedCue].text.replace(/\n/g, " ")} onChange={(e) => caps.text(pickedCue, e.target.value)} />}
                       <CaptionTools c={caps} sel={pickedCue} setSel={(i) => setPick(i === null ? null : { row: "captions", id: i })} now={nowOut} />
                     </>
                   ) : pick?.row === "names" ? (

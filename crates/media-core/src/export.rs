@@ -409,11 +409,19 @@ pub fn shots_xml(title: &str, files: &[&MediaInfo], lead: &MediaInfo, video: &[V
     let rate = rate_xml(tb, ntsc);
     let mut defined = std::collections::HashSet::new();
     let mut x = format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE xmeml>\n<xmeml version=\"4\">\n<sequence id=\"sequence-1\"><name>{}</name><duration>{total}</duration>{rate}<timecode>{rate}<string>00:00:00:00</string><frame>0</frame><displayformat>NDF</displayformat></timecode><media>\n<video><format><samplecharacteristics>{rate}<width>{}</width><height>{}</height><pixelaspectratio>square</pixelaspectratio></samplecharacteristics></format>\n", esc(title), lead.width.max(16), lead.height.max(16));
+    // a photo has no length of its own: it gets the longest it is shown for, at the timeline's rate
+    let stills: Vec<Option<MediaInfo>> = files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let longest = video.iter().flatten().filter(|s| s.0 == i).map(|s| (s.3 * fps).round() as usize + s.2).max()?;
+            (f.duration < 0.2).then(|| MediaInfo { duration: longest as f64 / fps, fps_num: lead.fps_num, fps_den: lead.fps_den, ..(*f).clone() })
+        })
+        .collect();
     let mut item = |x: &mut String, id: String, (i, s, n, at): Shot, sound: bool| {
-        let f = files[i];
+        let f = stills[i].as_ref().unwrap_or(files[i]);
         let first = (at * fps).round() as usize;
-        // a photo has no length of its own
-        let len = if f.duration < 0.2 { first + n } else { (f.duration * fps).round() as usize };
+        let len = (f.duration * fps).round() as usize;
         let _ = write!(
             x,
             "<clipitem id=\"{id}\"><name>{}</name><enabled>TRUE</enabled><duration>{len}</duration>{rate}<start>{s}</start><end>{}</end><in>{first}</in><out>{}</out>{}{}{}</clipitem>\n",

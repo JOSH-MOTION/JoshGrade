@@ -411,6 +411,20 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
     }
   };
 
+  // see-through video with the design, and the text beside it, to lay over the clip in Premiere
+  const [clearPng, setClearPng] = useState(false);
+  const clearCaptions = async () => {
+    if (!capItem || !itemCues.length) return;
+    const dest = await save({ title: "Save the captions for Premiere", defaultPath: `${dirName(capItem.path)}/${stem(capItem.path)} captions.mov`, filters: [{ name: "See-through video", extensions: ["mov"] }] });
+    if (!dest) return;
+    try {
+      await invoke("job_caption_clear", { path: capItem.path, captions: { cues: itemCues, template: tplId, scale, position }, png: clearPng, dest });
+      setToast({ text: "Making the captions in the background. Follow it in Jobs (bottom left). Then in Premiere, put the .mov on a track above your video, starting at the same point." });
+    } catch (e) {
+      setToast({ text: String(e) });
+    }
+  };
+
   const capLive = active && tab === "captions";
   const capSource = usePreviewSource(capItem?.kind === "video" ? capItem.path : undefined, capLive);
   usePlayer(videoRef, capItem?.path, capItem?.kind === "video" ? capSource.url : capItem ? convertFileSrc(capItem.path) : "", capLive, tab === "captions" ? capItem?.kind : null);
@@ -849,8 +863,11 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
                 <div className="cap-progress small"><Spinner /> <span>{burning}</span></div>
               ) : (
                 <>
-                  <button className="primary wide" disabled={!itemCues.length} onClick={() => saveCaptionFile("srt")}>Save captions (SRT)…</button>
-                  <p className="save-hint">For Premiere (File › Import, then drag onto the timeline), CapCut, YouTube and Facebook.</p>
+                  <button className="primary wide" disabled={!itemCues.length} onClick={clearCaptions}>Captions for Premiere…</button>
+                  <p className="save-hint">Your captions with their design, on a see-through video. Import it in Premiere and put it on the track above your clip. The text is saved beside it (SRT).</p>
+                  <label className="check"><input type="checkbox" checked={clearPng} onChange={(e) => setClearPng(e.target.checked)} /> PNG video (bigger file; only if Premiere shows the captions on black)</label>
+                  <button className="wide" disabled={!itemCues.length} onClick={() => saveCaptionFile("srt")}>Text only (SRT)…</button>
+                  <p className="save-hint">For CapCut, YouTube and Facebook, or to restyle the captions in Premiere.</p>
                   <div className="btn-row">
                     <button disabled={!itemCues.length} onClick={() => saveCaptionFile("vtt")}>WebVTT…</button>
                     <button disabled={!itemCues.length} onClick={() => saveCaptionFile("txt")}>Transcript…</button>
