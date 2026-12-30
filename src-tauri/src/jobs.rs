@@ -161,7 +161,8 @@ pub fn job_sync_render(app: AppHandle, matches: Vec<Match>, out_dir: String, opt
                 return Err("cancelled".into());
             }
             ctx.progress(i as f32 / n.max(1) as f32, Some(base(&m.clip)));
-            match export::render_synced(&t, m, Path::new(&out_dir), &options) {
+            let mut part = |p: f32| ctx.progress((i as f32 + p) / n.max(1) as f32, None);
+            match export::render_synced(&t, m, Path::new(&out_dir), &options, &ctx.cancel, &mut part) {
                 Ok(p) => outs.push(p.to_string_lossy().into_owned()),
                 Err(e) => errors.push(format!("{}: {e}", base(&m.clip))),
             }
@@ -187,15 +188,15 @@ pub struct CaptionJob {
 pub fn job_caption_video(app: AppHandle, req: CaptionJob) -> u64 {
     let fonts = app.path().resource_dir().ok().map(|d| d.join("fonts")).filter(|d| d.exists());
     let title = format!("{} – {}", if req.mode == "burn" { "Burn captions" } else { "Add caption track" }, base(&req.path));
-    start(&app, "captions", title, move |_ctx| {
+    start(&app, "captions", title, move |ctx| {
         let t = tools()?;
         let out = if req.mode == "burn" {
             if !t.can_burn_subtitles() {
                 return Err("This copy of ffmpeg can't burn in captions. Use 'caption track' instead.".into());
             }
-            captions::burn_template(&t, Path::new(&req.path), &req.cues, &req.style, fonts.as_deref(), Path::new(&req.out_dir))
+            captions::burn_template(&t, Path::new(&req.path), &req.cues, &req.style, fonts.as_deref(), Path::new(&req.out_dir), &ctx.cancel, &mut |p| ctx.progress(p, None))
         } else {
-            captions::add_caption_track(&t, Path::new(&req.path), &req.cues, &req.language, Path::new(&req.out_dir))
+            captions::add_caption_track(&t, Path::new(&req.path), &req.cues, &req.language, Path::new(&req.out_dir), &ctx.cancel, &mut |p| ctx.progress(p, None))
         };
         out.map(|p| vec![p.to_string_lossy().into_owned()]).map_err(|e| e.to_string())
     })
@@ -342,4 +343,94 @@ pub async fn edit_graded_frame(path: String, time: f64, settings: Option<Setting
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An SDR colour as the HLG signal of the same scene (white of paper at 203 nits).
+    fn to_hlg(c: [f32; 3]) -> [f32; 3] {
+        let l = c.map(|v| v.powf(2.4) * 203.0 / 1000.0);
+        let w = [0.6274 * l[0] + 0.3293 * l[1] + 0.0433 * l[2], 0.0691 * l[0] + 0.9195 * l[1] + 0.0114 * l[2], 0.0164 * l[0] + 0.0880 * l[1] + 0.8956 * l[2]];
+        let y = (0.2627 * w[0] + 0.6780 * w[1] + 0.0593 * w[2]).max(1e-6);
+        w.map(|v| {
+            let e = (v * y.powf(-1.0 / 6.0)).max(0.0);
+            if e <= 1.0 / 12.0 { (3.0 * e).sqrt() } else { 0.178_832_77 * (12.0 * e - 0.284_668_92).ln() + 0.559_910_7 }
+        })
+    }
+
+    /// The same scene filmed in SDR and in HDR must look the same after an automatic grade, in the
+    /// paused preview and in the export.
+    #[test]
+    fn hdr_is_graded_like_sdr() {
+        let Ok(t) = Tools::locate() else { return };
+        let dir = std::env::temp_dir().join(format!("jg-hdr-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (w, h) = (320usize, 180usize);
+        // a dull scene: a dark room, a face, green leaves, a pale shirt, a lamp
+        let scene = |x: usize, y: usize| -> [f32; 3] {
+            let s = 0.75 + 0.25 * (y as f32 / h as f32);
+            let c = match (x * 5 / w, y * 2 / h) {
+                (0, 0) => [0.20, 0.17, 0.15], (1, 0) => [0.55, 0.40, 0.32], (2, 0) => [0.30, 0.42, 0.22], (3, 0) => [0.62, 0.64, 0.70], (4, 0) => [0.72, 0.68, 0.55],
+                (0, 1) => [0.10, 0.09, 0.09], (1, 1) => [0.36, 0.25, 0.20], (2, 1) => [0.45, 0.45, 0.45], (3, 1) => [0.25, 0.28, 0.42], _ => [0.52, 0.30, 0.28],
+            };
+            c.map(|v: f32| v * s)
+        };
+        let make = |name: &str, hlg: bool| {
+            let mut raw = Vec::new();
+            for y in 0..h {
+                for x in 0..w {
+                    let c = scene(x, y);
+                    for v in if hlg { to_hlg(c) } else { c } {
+                        raw.extend(((v.clamp(0.0, 1.0) * 65535.0) as u16).to_le_bytes());
+                    }
+                }
+            }
+            let (r, p) = (dir.join("raw"), dir.join(name));
+            std::fs::write(&r, raw).unwrap();
+            let (m, tr, pr) = if hlg { ("bt2020nc", "arib-std-b67", "bt2020") } else { ("bt709", "bt709", "bt709") };
+            let ok = t.ffmpeg_cmd().args(["-y", "-f", "rawvideo", "-pix_fmt", "rgb48le", "-s", "320x180", "-r", "25", "-stream_loop", "24", "-i"]).arg(&r)
+                .args(["-vf", &format!("scale=out_color_matrix={}:out_range=tv,format=yuv420p10le,setparams=range=tv:colorspace={m}:color_trc={tr}:color_primaries={pr}", if hlg { "bt2020" } else { "bt709" })])
+                .args(["-c:v", "ffv1", "-colorspace", m, "-color_trc", tr, "-color_primaries", pr, "-color_range", "tv"]).arg(&p).status().unwrap();
+            assert!(ok.success());
+            p.to_string_lossy().into_owned()
+        };
+        let mean = |f: &Path| -> Vec<[f32; 3]> {
+            let (w, _, d) = edit::frame_rgb(&t, f, if f.extension().is_some_and(|e| e == "jpg") { 0.0 } else { 0.4 }, 320).unwrap();
+            (0..10).map(|i| {
+                let (cx, cy) = ((i % 5) * 64 + 32, (i / 5) * 90 + 45);
+                let mut s = [0f32; 3];
+                for y in cy - 8..cy + 8 { for x in cx - 8..cx + 8 { for c in 0..3 { s[c] += d[(y * w as usize + x) * 3 + c] as f32 / 256.0; } } }
+                s
+            }).collect()
+        };
+        let far = |a: &[[f32; 3]], b: &[[f32; 3]]| a.iter().flatten().zip(b.iter().flatten()).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+        let settings = Settings { auto: true, ..Default::default() };
+        let (mut plain, mut graded, mut seen) = (Vec::new(), Vec::new(), Vec::new());
+        for (name, hlg) in [("sdr.mkv", false), ("hdr.mkv", true)] {
+            let p = make(name, hlg);
+            let clips = [EditClip { path: p.clone(), info: None, keep: vec![] }];
+            let cube = video_lut(&t, &clips, &settings).unwrap();
+            for lut in [None, Some(cube.to_string_lossy().into_owned())] {
+                let out = dir.join("out.mp4");
+                edit::export(&t, &clips, &ExportOptions { lut: lut.clone(), ..Default::default() }, &out, &AtomicBool::new(false), |_| {}).unwrap();
+                if lut.is_some() { graded.push(mean(&out)) } else { plain.push(mean(&out)) }
+            }
+            // what the screen shows: the paused, graded picture of each tab, and the light copy
+            let small = |j: Vec<u8>| { let f = dir.join("seen.jpg"); std::fs::write(&f, j).unwrap(); mean(&f) };
+            let (fw, fh, rgb) = edit::frame_rgb(&t, Path::new(&p), 0.4, 320).unwrap();
+            let photo = grade_core::Photo { width: fw, height: fh, data: rgb.chunks_exact(3).map(|c| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0]).collect(), from_raw: false };
+            let paused = small(grade_core::encode::jpeg_bytes(&video_grade(&t, &clips, &settings).unwrap().apply(&photo), 95).unwrap());
+            let timeline = small(edit::frame_jpeg(&t, Path::new(&p), 0.4, 320, Some(&cube)).unwrap());
+            let (light, _) = media_core::proxy::ensure_proxy(&t, Path::new(&p), &dir, true, &AtomicBool::new(false), &mut |_| {}).unwrap();
+            seen.push([far(&paused, graded.last().unwrap()), far(&timeline, graded.last().unwrap()), far(&mean(&light), plain.last().unwrap())]);
+            let _ = std::fs::remove_file(cube);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        println!("plain {:.1} graded {:.1}", far(&plain[0], &plain[1]), far(&graded[0], &graded[1]));
+        println!("screen against export: paused in Edit, paused on the Timeline, light copy: {seen:.1?}");
+        assert!(far(&plain[0], &plain[1]) < 4.0 && far(&graded[0], &graded[1]) < 5.0);
+        assert!(seen.iter().flatten().all(|d| *d < 6.0));
+    }
 }

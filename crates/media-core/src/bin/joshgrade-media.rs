@@ -58,7 +58,7 @@ fn main() {
             }
             if let Some(out) = flag("--out") {
                 for m in rep.matches.iter().filter(|m| m.reference.is_some() && Some(&m.clip) != m.reference.as_ref()) {
-                    let p = export::render_synced(&tools, m, std::path::Path::new(&out), &export::RenderOptions { keep_camera_audio: true, fix_drift: true }).unwrap();
+                    let p = export::render_synced(&tools, m, std::path::Path::new(&out), &export::RenderOptions { keep_camera_audio: true, fix_drift: true }, &Default::default(), &mut |_| {}).unwrap();
                     println!("wrote {}", p.display());
                 }
             }
@@ -93,16 +93,16 @@ fn main() {
                     if let Some(a) = flag("--ass") {
                         std::fs::write(format!("{a}.{id}.ass"), templates::to_ass(&cues, t, &templates::RenderOpts { width: 1080, height: 1920, scale: 1.0, position: String::new() })).unwrap();
                     }
-                    let p = captions::burn_template(&tools, &video, &cues, &captions::TemplateStyle { template: id.into(), scale: 1.0, position: String::new() }, fonts.as_deref(), std::path::Path::new(&out)).unwrap();
+                    let p = captions::burn_template(&tools, &video, &cues, &captions::TemplateStyle { template: id.into(), scale: 1.0, position: String::new() }, fonts.as_deref(), std::path::Path::new(&out), &Default::default(), &mut |_| {}).unwrap();
                     println!("{id}: {}", p.display());
                 }
             }
             if let (Some(preset), Some(out)) = (flag("--burn"), flag("--out")) {
                 let style = captions::BurnStyle { preset: preset.clone(), size: 5.0, position: "bottom".into() };
                 let use_cues = if preset == "bold" { &social } else { &cues };
-                let p = captions::burn_captions(&tools, &video, use_cues, &style, std::path::Path::new(&out)).unwrap();
+                let p = captions::burn_captions(&tools, &video, use_cues, &style, std::path::Path::new(&out), &Default::default(), &mut |_| {}).unwrap();
                 println!("burned {}", p.display());
-                let p = captions::add_caption_track(&tools, &video, &cues, &tr.language, std::path::Path::new(&out)).unwrap();
+                let p = captions::add_caption_track(&tools, &video, &cues, &tr.language, std::path::Path::new(&out), &Default::default(), &mut |_| {}).unwrap();
                 println!("soft track {}", p.display());
             }
         }

@@ -957,8 +957,7 @@ fn main() {
             autocut::clip_thumb,
             autocut::job_autocut,
             autocut::lower_layout,
-            autocut::edit_find_bad,
-            video::caption_into_video
+            autocut::edit_find_bad
         ])
         .run(tauri::generate_context!())
         .expect("error while running JoshGrade");

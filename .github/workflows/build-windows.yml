@@ -39,13 +39,15 @@ jobs:
       - name: Get ffmpeg + ffprobe (bundled inside the app, for the video tools)
         shell: pwsh
         run: |
-          $zip = "$env:RUNNER_TEMP\ffmpeg.zip"
-          Invoke-WebRequest "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile $zip
-          Expand-Archive $zip -DestinationPath "$env:RUNNER_TEMP\ff"
-          $bin = Get-ChildItem "$env:RUNNER_TEMP\ff" -Recurse -Filter ffmpeg.exe | Select-Object -First 1
+          # the same version as in the Mac app and the tests, checked before it goes in
+          $base = "https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1"
+          $want = @{ ffmpeg = "04e1307997530f9cf2fe35cba2ca7e8875ca91da02f89d6c7243df819c94ad00"; ffprobe = "3a7e2dc003dc2cd1472827e4c7c4f056ae1ae0ae7c5bbc580c99b49827351ba4" }
           New-Item -ItemType Directory -Force src-tauri\binaries | Out-Null
-          Copy-Item $bin.FullName src-tauri\binaries\ffmpeg-x86_64-pc-windows-msvc.exe
-          Copy-Item (Join-Path $bin.DirectoryName ffprobe.exe) src-tauri\binaries\ffprobe-x86_64-pc-windows-msvc.exe
+          foreach ($t in "ffmpeg", "ffprobe") {
+            $out = "src-tauri\binaries\$t-x86_64-pc-windows-msvc.exe"
+            Invoke-WebRequest "$base/$t-win32-x64" -OutFile $out -MaximumRetryCount 5 -RetryIntervalSec 5
+            if ((Get-FileHash $out -Algorithm SHA256).Hash -ne $want[$t]) { throw "$t is not the file it should be" }
+          }
           & src-tauri\binaries\ffmpeg-x86_64-pc-windows-msvc.exe -version | Select-Object -First 1
 
       - name: Install JavaScript dependencies

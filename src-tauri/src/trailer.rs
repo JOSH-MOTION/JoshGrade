@@ -60,7 +60,7 @@ pub async fn preview_source(app: AppHandle, state: TSt<'_>, path: String, force:
         let src = Path::new(&path);
         let info = media_core::ffmpeg::probe(&t, src).map_err(|e| e.to_string())?;
         let force = force.unwrap_or(false);
-        let Some(reason) = proxy::needs_proxy(&info).or_else(|| (force && info.has_video).then(|| proxy::STRUGGLES.to_string())) else { return Ok(PreviewSource { src: path.clone(), reason: None }) };
+        let Some(reason) = proxy::why(&t, src, &info).or_else(|| (force && info.has_video).then(|| proxy::STRUGGLES.to_string())) else { return Ok(PreviewSource { src: path.clone(), reason: None }) };
         let emit = |progress: f32| {
             let _ = app.emit("proxy-progress", ProxyProgress { path: path.clone(), progress, reason: reason.clone() });
         };
@@ -158,7 +158,7 @@ pub async fn trailer_draft(app: AppHandle, state: TSt<'_>, mut spec: Spec, grade
         spec.draft = true;
         // light copies make the quick version quicker
         for l in &mut spec.lines {
-            let p = proxy::proxy_path(&proxies, Path::new(&l.path));
+            let p = proxy::proxy_path(&t, &proxies, Path::new(&l.path));
             if p.exists() {
                 l.path = p.to_string_lossy().into_owned();
             }

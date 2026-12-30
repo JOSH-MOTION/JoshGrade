@@ -81,6 +81,19 @@ fn read(pix: &str, range: &str, space: &str, transfer: &str, w: u32, h: u32) -> 
 }
 
 impl Colour {
+    pub fn is_hdr(&self) -> bool {
+        self.hdr.is_some()
+    }
+
+    /// The picture as 8-bit RGB in the common form's colours, for looking at and for working out a
+    /// grade: exactly what the export will put that grade on.
+    pub fn rgb(&self, scale: &str) -> std::io::Result<String> {
+        Ok(match self.hdr {
+            Some(h) => format!("scale={scale}{},format=gbrp10le,lut3d=file='{}':interp=tetrahedral,format=rgb24", self.read(), crate::edit::filter_path(&hdr_cube(h)?.to_string_lossy())),
+            None => format!("scale={scale}{},format=rgb24", self.read()),
+        })
+    }
+
     /// What a `scale` needs to read this file rightly, when its result is RGB.
     pub fn read(&self) -> String {
         if self.rgb {
@@ -90,9 +103,9 @@ impl Colour {
     }
 
     /// Scale (its options) and `rest` (filters ending in a comma, or nothing), into the common
-    /// form. HDR is brought to SDR, unless a grade made from the picture as it is follows.
-    pub fn bring(&self, scale: &str, rest: &str, graded: bool) -> std::io::Result<String> {
-        if let Some(h) = self.hdr.filter(|_| !graded) {
+    /// form. HDR is brought to SDR here, before any grade: grades are worked out on `rgb`.
+    pub fn bring(&self, scale: &str, rest: &str) -> std::io::Result<String> {
+        if let Some(h) = self.hdr {
             let cube = hdr_cube(h)?;
             return Ok(format!("scale={scale}{},format=gbrp10le,{rest}lut3d=file='{}':interp=tetrahedral,{TO_YUV}", self.read(), crate::edit::filter_path(&cube.to_string_lossy())));
         }
@@ -109,6 +122,35 @@ impl Colour {
         }
         Ok(format!("{s},format=yuv420p,{rest}{TAG}"))
     }
+}
+
+/// Subtitles, their colours changed so that they come out as designed: ffmpeg up to at least 6.1
+/// draws them with BT.601 numbers whatever the picture is, and newer ones do so when the header
+/// asks for it, which it does here. For drawing on the common form only, not on RGB.
+pub fn drawn(ass: &str) -> String {
+    let ass = &ass.replacen("YCbCr Matrix: TV.709", "YCbCr Matrix: TV.601", 1);
+    let b = ass.as_bytes();
+    let mut out = String::with_capacity(ass.len());
+    let mut i = 0;
+    while let Some(k) = ass[i..].find("&H").map(|k| i + k) {
+        out.push_str(&ass[i..k + 2]);
+        let n = b[k + 2..].iter().take_while(|c| c.is_ascii_hexdigit()).count();
+        let hex = &ass[k + 2..k + 2 + n];
+        match (n, u32::from_str_radix(hex, 16)) {
+            // a colour is BBGGRR, with the see-through part before it in styles; two digits are that part alone
+            (6 | 8, Ok(v)) => {
+                let c = [v & 255, v >> 8 & 255, v >> 16 & 255].map(|x| x as f64);
+                let y = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+                let (cb, cr) = ((c[2] - y) / 1.8556, (c[0] - y) / 1.5748);
+                let d = [y + 1.402 * cr, y - 0.344_136 * cb - 0.714_136 * cr, y + 1.772 * cb].map(|x| x.round().clamp(0.0, 255.0) as u32);
+                let _ = write!(out, "{}{:02X}{:02X}{:02X}", &hex[..n - 6], d[2], d[1], d[0]);
+            }
+            _ => out.push_str(hex),
+        }
+        i = k + 2 + n;
+    }
+    out.push_str(&ass[i..]);
+    out
 }
 
 /// HDR signal (BT.2020) to an SDR one (BT.709): white of paper stays near white, and what is
@@ -174,7 +216,15 @@ mod tests {
         assert!(read("rgb24", "pc", "gbr", "", 900, 900).rgb);
         assert_eq!(read("yuv420p10le", "tv", "bt2020nc", "arib-std-b67", 1920, 1080), Colour { matrix: Some("bt2020"), hdr: Some(Hdr::Hlg), ..Default::default() });
         // an ordinary clip that needs nothing is only labelled
-        assert_eq!(Colour::default().bring("640:360", "", false).unwrap(), format!("scale=640:360,format=yuv420p,{TAG}"));
+        assert_eq!(Colour::default().bring("640:360", "").unwrap(), format!("scale=640:360,format=yuv420p,{TAG}"));
+    }
+
+    #[test]
+    fn subtitle_colours() {
+        // white, black and grey stay; see-through parts are left alone; Ghanaian letters survive
+        let s = "Style: D,&H00FFFFFF,&H80000000\nDialogue: {\\1a&H40&\\1c&H808080&}Ɔsɛe & Hope &H";
+        assert_eq!(drawn(s), s);
+        assert_eq!(drawn("{\\c&H0AD6FF&}"), "{\\c&H13DFFA&}");
     }
 
     #[test]

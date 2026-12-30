@@ -36,6 +36,13 @@ for f in ("c709", "cnone", "csd", "cfull"):
     run("json", "render", job("b.json", {"scene": sc, "spec": spec}), "o.mp4"); l = labels("o.mp4")
     r = {"photo jpg": off(seen("o.mp4", .24)), "as it is": off(seen("o.mp4", .8)), "dissolve": off(seen("o.mp4", 1.2)), "colour table": off(seen("o.mp4", 1.7)), "dark edges (none)": off(seen("o.mp4", 2.2)), "picture png": off(seen("o.mp4", 2.6))}
     ok(f"{f}: colours kept", max(r.values()) <= 4, {k: round(v, 1) for k, v in r.items()}); ok(f"{f}: one label", len(l) == 1 and "bt709" in str(l) and "tv" in str(l), l)
+# colours chosen for words must come out as chosen: a gold caption box on a grey picture
+ff("-f", "lavfi", "-i", "color=c=gray:s=1280x720:r=25:d=2", "-f", "lavfi", "-t", "2", "-i", "sine", "-vf", f"scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,{TAG('bt709')}", "-c:v", "libx264", "-c:a", "aac", "grey.mp4")
+sc = json.loads(run("json", "videos", job("a.json", {"paths": [f"{D}/grey.mp4"]})))
+for want in ("#D8402F", "#E9B825", "#286EF0"):
+    run("json", "render", job("b.json", {"scene": sc, "spec": {**base, "cuts": [{"start": 0, "end": 2, "camera": 0, "fx": [], "ops": []}], "lowers": [{"name": "MMMMMMMMMM", "role": "MMMMMMMMMMMMMMMMMMMM", "design": "box", "side": "left", "color": want, "start": 0, "len": 2, "scale": 1.6}]}}), "o.mp4")
+    a = np.frombuffer(ff("-ss", "1", "-i", "o.mp4", "-frames:v", "1", "-vf", "scale=in_color_matrix=bt709:in_range=tv,format=rgb24", "-f", "rawvideo", "-"), np.uint8).reshape(720, 1280, 3).astype(int)
+    c = np.array([int(want[i:i + 2], 16) for i in (1, 3, 5)]); n = int((abs(a - c).max(2) <= 4).sum()); ok(f"name in {want} comes out in that colour", n > 3000, f"{n} points")
 # the Edit tab: clips of every kind joined, with and without a colour table
 MEDIA = os.path.join(os.path.dirname(os.path.dirname(BIN)), "joshgrade-media")
 for lut in ([], ["--lut", f"{D}/id.cube"]):

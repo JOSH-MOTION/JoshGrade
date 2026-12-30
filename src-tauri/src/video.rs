@@ -1,11 +1,11 @@
 //! Video commands: PluralEyes-style audio sync and offline auto captions.
 
-use media_core::captions::{self, Cue, CueStyle, TemplateStyle, TranscribeOptions, Transcript, Word};
+use media_core::captions::{self, Cue, CueStyle, TranscribeOptions, Transcript, Word};
 use media_core::templates::{self, Template};
 use media_core::export::{self, RenderOptions};
 use media_core::ffmpeg::{self, MediaInfo, Tools};
 use media_core::sync::{self, Match, SyncReport};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -140,7 +140,7 @@ pub async fn sync_render(app: AppHandle, state: VSt<'_>, matches: Vec<Match>, ou
             if cancel.load(Ordering::Relaxed) {
                 break;
             }
-            let r = export::render_synced(&t, m, Path::new(&out_dir), &options);
+            let r = export::render_synced(&t, m, Path::new(&out_dir), &options, &cancel, &mut |_| {});
             if r.is_ok() {
                 ok += 1;
             }
@@ -353,11 +353,6 @@ pub fn caption_cues(words: Vec<Word>, template: String, width: u32, height: u32,
     Ok(captions::build_cues(&words, &style))
 }
 
-fn fonts_dir(app: &AppHandle) -> Option<PathBuf> {
-    let dir = app.path().resource_dir().ok()?.join("fonts");
-    dir.is_dir().then_some(dir)
-}
-
 /// Save captions as a file: "srt", "vtt" or "txt".
 #[tauri::command]
 pub fn caption_save(cues: Vec<Cue>, words: Vec<Word>, format: String, dest: String) -> Result<String, String> {
@@ -374,33 +369,4 @@ pub fn caption_save(cues: Vec<Cue>, words: Vec<Word>, format: String, dest: Stri
     };
     std::fs::write(&dest, text).map_err(|e| e.to_string())?;
     Ok(dest)
-}
-
-#[derive(Deserialize)]
-pub struct IntoVideo {
-    path: String,
-    cues: Vec<Cue>,
-    language: String,
-    /// "track" (switchable, instant) or "burn" (into the picture).
-    mode: String,
-    style: TemplateStyle,
-    out_dir: String,
-}
-
-#[tauri::command]
-pub async fn caption_into_video(app: AppHandle, req: IntoVideo) -> Result<String, String> {
-    let fonts = fonts_dir(&app);
-    blocking(move || {
-        let t = tools()?;
-        let out = if req.mode == "burn" {
-            if !t.can_burn_subtitles() {
-                return Err("This copy of ffmpeg can't burn in captions. Use 'caption track' instead.".into());
-            }
-            captions::burn_template(&t, Path::new(&req.path), &req.cues, &req.style, fonts.as_deref(), Path::new(&req.out_dir))
-        } else {
-            captions::add_caption_track(&t, Path::new(&req.path), &req.cues, &req.language, Path::new(&req.out_dir))
-        };
-        out.map(|p| p.to_string_lossy().into_owned()).map_err(|e| e.to_string())
-    })
-    .await
 }

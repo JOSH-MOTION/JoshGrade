@@ -138,7 +138,7 @@ Switch to **Video › Auto captions**, add a video and press **Generate captions
 
 Keys: Space or J K L play, V choose, C cut, S split, M marker, I O mark in Source, `,` insert, `.` lay over, arrows one frame, Home and End, Delete, Cmd+Z undo, Cmd+S save, `` ` `` only the picture.
 
-iPhone and camera HDR clips are brought to normal colours in the export, so they look right everywhere.
+iPhone and camera HDR clips (HLG and HDR10) are brought to normal colours first, then graded, so the screen, the grade and the export agree and the video looks right everywhere. Log footage (S-Log, C-Log, V-Log) can't be recognised by itself: auto colour improves it, but convert it with the camera's LUT first for the best result.
 
 Sharpen, grain, telephone, echo and music that goes down under speech are only in the export and in *Preview a minute*.
 
@@ -154,7 +154,7 @@ Sharpen, grain, telephone, echo and music that goes down under speech are only i
 
 ## Background jobs
 
-Exports run in the background: saving synced videos, burning captions and edit exports. **Jobs** (bottom left) shows each one's progress, lets you stop it and opens the result. You can run several at once and keep grading photos while they run.
+Exports run in the background: saving synced videos, burning captions and edit exports. **Jobs** (bottom left) shows each one's progress, lets you stop it (nothing half-finished is left behind) and opens the result. The computer's video chip does the encoding when it has one that works (Apple, NVIDIA, AMD, Intel); otherwise the processor does. You can run several at once and keep grading photos while they run.
 
 ## Install
 

@@ -46,12 +46,21 @@ jobs:
         run: |
           mkdir -p src-tauri/binaries && cd src-tauri/binaries
           base=https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1
+          # checked before they go in
+          cat > sums <<'SUMS'
+          a90e3db6a3fd35f6074b013f948b1aa45b31c6375489d39e572bea3f18336584  ffmpeg-aarch64-apple-darwin
+          ebdddc936f61e14049a2d4b549a412b8a40deeff6540e58a9f2a2da9e6b18894  ffmpeg-x86_64-apple-darwin
+          bb2db6f5d8cef919da12fbf592119a987202a8c060a886f3cab091f9cab90b64  ffprobe-aarch64-apple-darwin
+          fa3add0ce901f7241abe0dfc0155d958fc834aca3f8ce61f87cc712ae669c1e0  ffprobe-x86_64-apple-darwin
+          SUMS
           for tool in ffmpeg ffprobe; do
             curl -fsSL --retry 5 -o $tool-aarch64-apple-darwin $base/$tool-darwin-arm64
             curl -fsSL --retry 5 -o $tool-x86_64-apple-darwin $base/$tool-darwin-x64
+            grep "$tool-" sums | shasum -a 256 -c -
             # one file for both kinds of Mac, for the universal app
             lipo -create -output $tool-universal-apple-darwin $tool-aarch64-apple-darwin $tool-x86_64-apple-darwin
           done
+          rm sums
           chmod +x ffmpeg-* ffprobe-*
           codesign --force --sign - ffmpeg-* ffprobe-*
           ./ffmpeg-aarch64-apple-darwin -version | head -1

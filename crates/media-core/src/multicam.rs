@@ -557,7 +557,7 @@ pub fn watch(tools: &Tools, play: &Path, info: &MediaInfo, a: f64, b: f64, faces
             cmd.args(["-skip_frame", "nokey"]);
         }
         cmd.args(["-ss", &format!("{:.3}", first as f64 * SLOT), "-t", &format!("{:.3}", (last - first).max(1) as f64 * SLOT)]).arg("-i").arg(play);
-        cmd.args(["-an", "-sn", "-dn", "-vf", &format!("fps={}:start_time=0,scale={fw}:{fh}:flags=area,format=rgb24", 1.0 / SLOT), "-f", "rawvideo", "-"]);
+        cmd.args(["-an", "-sn", "-dn", "-vf", &format!("fps={}:start_time=0,{}", 1.0 / SLOT, tone::of(tools, play).rgb(&format!("{fw}:{fh}:flags=area"))?), "-f", "rawvideo", "-"]);
         let mut child = cmd.stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
         let mut out = child.stdout.take().unwrap();
         let mut buf = vec![0u8; fw * fh * 3];
@@ -1238,6 +1238,10 @@ fn frames(cuts: &[Cut], fps: f64) -> Vec<usize> {
 }
 
 pub fn render(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Path>, out: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<PathBuf, Error> {
+    crate::edit::hardware_or_not(|| render_once(tools, scene, spec, fonts, out, cancel, progress))
+}
+
+fn render_once(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Path>, out: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<PathBuf, Error> {
     if spec.cuts.is_empty() {
         return Err(Error::Other("There is nothing to export: every part was removed.".into()));
     }
@@ -1297,9 +1301,9 @@ impl<'a> Shown<'a> {
         let size = |tools: &Tools| {
             let c = tone::of(tools, Path::new(self.path));
             if fit {
-                c.bring(&format!("{w}:{h}:force_original_aspect_ratio=decrease:flags=bicubic"), &format!("pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,"), self.lut.is_some())
+                c.bring(&format!("{w}:{h}:force_original_aspect_ratio=decrease:flags=bicubic"), &format!("pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black,setsar=1,"))
             } else {
-                c.bring(&format!("{w}:{h}:force_original_aspect_ratio=increase:flags=bicubic"), &format!("crop={w}:{h}:'max(0,min(iw-ow,iw*{x:.4}-ow/2))':(ih-oh)/2,setsar=1,"), self.lut.is_some())
+                c.bring(&format!("{w}:{h}:force_original_aspect_ratio=increase:flags=bicubic"), &format!("crop={w}:{h}:'max(0,min(iw-ow,iw*{x:.4}-ow/2))':(ih-oh)/2,setsar=1,"))
             }
         };
         let mut f = if self.path.is_empty() {
@@ -1340,7 +1344,7 @@ fn pieces(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Path>,
     // carries on through a change of camera instead of starting again
     let caps = spec.captions.as_ref().filter(|c| !c.cues.is_empty()).and_then(|c| Some((c, crate::templates::template(&c.template)?)));
     if let Some((c, tpl)) = caps {
-        std::fs::write(work.join("captions.ass"), crate::templates::to_ass(&c.cues, tpl, &crate::templates::RenderOpts { width: w, height: h, scale: if c.scale > 0.0 { c.scale } else { 1.0 }, position: c.position.clone() }))?;
+        std::fs::write(work.join("captions.ass"), tone::drawn(&crate::templates::to_ass(&c.cues, tpl, &crate::templates::RenderOpts { width: w, height: h, scale: if c.scale > 0.0 { c.scale } else { 1.0 }, position: c.position.clone() })))?;
     }
     // ---- picture, one shot at a time: steady memory however long the video is
     let mut list = String::new();
@@ -1401,7 +1405,7 @@ fn pieces(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Path>,
             let at = done as f64 / fps;
             if spec.lowers.iter().any(|l| l.start < at + secs && l.start + l.len + 1.0 > at) {
                 let a = format!("l{k}_{part}.ass");
-                std::fs::write(work.join(&a), crate::kinetic::to_ass(&[], w, h) + &lower::to_ass_events(&spec.lowers, w, h, at))?;
+                std::fs::write(work.join(&a), tone::drawn(&(crate::kinetic::to_ass(&[], w, h) + &lower::to_ass_events(&spec.lowers, w, h, at))))?;
                 vf.push(format!("ass={a}:fontsdir='{}'", filter_path(&fd.to_string_lossy())));
             }
             if caps.is_some_and(|c| c.0.cues.iter().any(|c| c.start < at + secs && c.end > at)) {

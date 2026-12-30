@@ -304,6 +304,10 @@ pub fn size(spec: &Spec) -> (u32, u32) {
 }
 
 pub fn render(tools: &Tools, spec: &Spec, fonts: Option<&Path>, out: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<PathBuf, Error> {
+    crate::edit::hardware_or_not(|| render_once(tools, spec, fonts, out, cancel, progress))
+}
+
+fn render_once(tools: &Tools, spec: &Spec, fonts: Option<&Path>, out: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<PathBuf, Error> {
     if spec.lines.is_empty() {
         return Err(Error::Other("Add at least one line to the trailer.".into()));
     }
@@ -335,7 +339,7 @@ pub fn render(tools: &Tools, spec: &Spec, fonts: Option<&Path>, out: &Path, canc
         cmd.args(["-ss", &format!("{a:.4}"), "-t", &format!("{d:.4}"), "-i"]).arg(&l.path);
         let x = l.focus.unwrap_or(0.5).clamp(0.0, 1.0);
         if info.has_video {
-            let form = crate::tone::of(tools, Path::new(&l.path)).bring(&format!("{w}:{h}:force_original_aspect_ratio=increase:flags=bicubic"), &format!("crop={w}:{h}:'max(0,min(iw-ow,iw*{x:.4}-ow/2))':(ih-oh)/2,setsar=1,fps={fps_s},"), spec.lut.is_some())?;
+            let form = crate::tone::of(tools, Path::new(&l.path)).bring(&format!("{w}:{h}:force_original_aspect_ratio=increase:flags=bicubic"), &format!("crop={w}:{h}:'max(0,min(iw-ow,iw*{x:.4}-ow/2))':(ih-oh)/2,setsar=1,fps={fps_s},"))?;
             let _ = write!(
                 g,
                 "[{i}:v:0]setpts=PTS-STARTPTS,{form},tpad=stop_mode=clone:stop_duration=1,trim=duration={d:.4},setpts=PTS-STARTPTS,fade=t=in:st=0:d=0.10,fade=t=out:st={:.4}:d=0.12[v{i}];",
@@ -419,7 +423,7 @@ pub fn render(tools: &Tools, spec: &Spec, fonts: Option<&Path>, out: &Path, canc
     static N: AtomicU64 = AtomicU64::new(0);
     let work = std::env::temp_dir().join(format!("joshgrade-trailer-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&work)?;
-    std::fs::write(work.join("t.ass"), kinetic::to_ass(&blocks, w, h) + &lower::to_ass_events(&spec.lowers, w, h, 0.0))?;
+    std::fs::write(work.join("t.ass"), crate::tone::drawn(&(kinetic::to_ass(&blocks, w, h) + &lower::to_ass_events(&spec.lowers, w, h, 0.0))))?;
     let fd = match fonts {
         Some(p) => p.to_path_buf(),
         None => {

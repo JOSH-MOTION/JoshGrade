@@ -42,13 +42,25 @@ pub fn needs_proxy(info: &MediaInfo) -> Option<String> {
     None
 }
 
+/// Why this file on disk needs one: as above, and HDR always, so that what is seen while editing
+/// has the colours of the export and not the screen's own idea of them.
+pub fn why(tools: &Tools, src: &Path, info: &MediaInfo) -> Option<String> {
+    if info.has_video && crate::tone::of(tools, src).is_hdr() {
+        return Some("HDR video, shown in the colours it will export in".into());
+    }
+    needs_proxy(info)
+}
+
 /// Why an easy file still got a copy.
 pub const STRUGGLES: &str = "this computer can't keep up with the original";
 
 /// Where the preview copy of `src` lives (changes if the file changes).
-pub fn proxy_path(cache: &Path, src: &Path) -> PathBuf {
+pub fn proxy_path(tools: &Tools, cache: &Path, src: &Path) -> PathBuf {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     src.to_string_lossy().hash(&mut h);
+    if crate::tone::of(tools, src).is_hdr() {
+        "sdr".hash(&mut h); // copies made before 0.6 kept the HDR signal
+    }
     if let Ok(m) = std::fs::metadata(src) {
         m.len().hash(&mut h);
         if let Ok(t) = m.modified() {
@@ -96,8 +108,8 @@ fn quiet(tools: &Tools) -> std::process::Command {
 /// computer turned out not to keep up with it. Returns (path, reason it was needed).
 pub fn ensure_proxy(tools: &Tools, src: &Path, cache: &Path, force: bool, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<(PathBuf, Option<String>), Error> {
     let info = probe(tools, src)?;
-    let Some(reason) = needs_proxy(&info).or_else(|| (force && info.has_video).then(|| STRUGGLES.to_string())) else { return Ok((src.to_path_buf(), None)) };
-    let out = proxy_path(cache, src);
+    let Some(reason) = why(tools, src, &info).or_else(|| (force && info.has_video).then(|| STRUGGLES.to_string())) else { return Ok((src.to_path_buf(), None)) };
+    let out = proxy_path(tools, cache, src);
     if out.exists() {
         return Ok((out, Some(reason)));
     }
@@ -115,7 +127,7 @@ pub fn ensure_proxy(tools: &Tools, src: &Path, cache: &Path, force: bool, cancel
             cmd.args(["-hwaccel", "videotoolbox"]);
         }
         cmd.args(["-threads", "2"]).arg("-y").arg("-i").arg(src);
-        let mut vf = String::from("scale=-2:'min(720,ih)':flags=bilinear,format=yuv420p");
+        let mut vf = crate::tone::of(tools, src).bring("-2:'min(720,ih)':flags=bilinear", "")?;
         let mut rate = fps.max(24.0);
         if fps > 31.0 {
             // every second (or fourth) picture: half the work to play, same length to the frame
@@ -130,7 +142,7 @@ pub fn ensure_proxy(tools: &Tools, src: &Path, cache: &Path, force: bool, cancel
             "h264_videotoolbox" => cmd.args(["-b:v", "4M", "-g", &gop, "-allow_sw", "1"]),
             _ => cmd.args(["-b:v", "4M", "-g", &gop]),
         };
-        cmd.args(["-c:a", "aac", "-b:a", "128k", "-ac", "2", "-movflags", "+faststart"]).arg(&tmp);
+        cmd.args(crate::tone::LABEL).args(["-c:a", "aac", "-b:a", "128k", "-ac", "2", "-movflags", "+faststart"]).arg(&tmp);
         match run_with_progress(cmd, info.duration, cancel, progress) {
             Ok(()) => {
                 done = true;

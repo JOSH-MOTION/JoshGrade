@@ -6,6 +6,7 @@ use crate::sync::Match;
 use crate::Error;
 use serde::Deserialize;
 use std::fmt::Write as _;
+use std::sync::atomic::AtomicBool;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -17,7 +18,7 @@ pub struct RenderOptions {
 }
 
 /// Write `clip` with the matched recorder audio. Video is copied untouched (no quality loss).
-pub fn render_synced(tools: &Tools, m: &Match, out_dir: &Path, opts: &RenderOptions) -> Result<PathBuf, Error> {
+pub fn render_synced(tools: &Tools, m: &Match, out_dir: &Path, opts: &RenderOptions, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<PathBuf, Error> {
     let reference = m.reference.as_ref().ok_or_else(|| Error::Other("this clip has no match".into()))?;
     let clip = Path::new(&m.clip);
     let ext = clip.extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase()).unwrap_or_default();
@@ -68,7 +69,10 @@ pub fn render_synced(tools: &Tools, m: &Match, out_dir: &Path, opts: &RenderOpti
     }
     cmd.args(["-t", &format!("{dur:.6}")]);
     cmd.arg(&out);
-    ffmpeg::run(cmd, &format!("Saving {}", ffmpeg::file_name(&out)))?;
+    if let Err(e) = crate::edit::run_with_progress(cmd, dur, cancel, progress) {
+        let _ = std::fs::remove_file(&out);
+        return Err(e);
+    }
     Ok(out)
 }
 

@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
 pub struct Segment {
@@ -100,19 +100,103 @@ pub fn clean(keep: &[Segment], duration: f64) -> Vec<Segment> {
     out
 }
 
-/// Hardware H.264 on Macs (fast, cool laptop), x264 elsewhere.
-pub fn video_codec(tools: &Tools, w: u32, h: u32, fps: f64) -> Vec<String> {
-    let has_vt = crate::ffmpeg::command(&tools.ffmpeg)
-        .args(["-hide_banner", "-encoders"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("h264_videotoolbox"))
-        .unwrap_or(false);
-    if has_vt {
-        // ~0.2 bits per pixel per frame: visually clean for edited footage.
-        let kbps = ((w as f64 * h as f64 * fps.max(24.0) * 0.2) / 1000.0).clamp(4_000.0, 80_000.0) as u64;
-        vec!["-c:v".into(), "h264_videotoolbox".into(), "-b:v".into(), format!("{kbps}k"), "-allow_sw".into(), "1".into(), "-profile:v".into(), "high".into()]
+/// The computer's own video chip, best first. Being in ffmpeg's list says nothing about the
+/// computer, so each is tried on a few real pictures of this size before it is used.
+fn chips() -> &'static [&'static str] {
+    if cfg!(target_os = "macos") {
+        &["h264_videotoolbox"]
     } else {
-        vec!["-c:v".into(), "libx264".into(), "-preset".into(), "veryfast".into(), "-crf".into(), "18".into()]
+        &["h264_nvenc", "h264_amf", "h264_qsv"]
+    }
+}
+
+fn chip_args(enc: &str, w: u32, h: u32, fps: f64) -> Vec<String> {
+    let a: Vec<String> = match enc {
+        "h264_videotoolbox" => {
+            // ~0.2 bits per pixel per frame: visually clean for edited footage.
+            let kbps = ((w as f64 * h as f64 * fps.max(24.0) * 0.2) / 1000.0).clamp(4_000.0, 80_000.0) as u64;
+            return ["-c:v", enc, "-b:v", &format!("{kbps}k"), "-allow_sw", "1", "-profile:v", "high"].map(String::from).to_vec();
+        }
+        "h264_nvenc" => ["-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", "19", "-b:v", "0", "-spatial-aq", "1", "-profile:v", "high"].map(String::from).to_vec(),
+        "h264_amf" => ["-usage", "transcoding", "-quality", "quality", "-rc", "cqp", "-qp_i", "18", "-qp_p", "20", "-profile:v", "high"].map(String::from).to_vec(),
+        _ => ["-preset", "medium", "-global_quality", "19", "-profile:v", "high"].map(String::from).to_vec(),
+    };
+    ["-c:v".to_string(), enc.to_string()].into_iter().chain(a).collect()
+}
+
+/// Encodes half a second and reads it back: the chip must be there, take this size, and give
+/// back every picture looking like the one it was given.
+fn chip_works(tools: &Tools, args: &[String], (w, h): (u32, u32), fps: f64) -> bool {
+    static N: AtomicU64 = AtomicU64::new(0);
+    let f = std::env::temp_dir().join(format!("joshgrade-chip-{}-{}.mp4", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let mut cmd = tools.ffmpeg_cmd();
+    cmd.args(["-y", "-f", "lavfi", "-i", &format!("testsrc2=s={w}x{h}:r={fps:.3},format=yuv420p"), "-frames:v", "12"]).args(args).args(["-pix_fmt", "yuv420p", "-bf", "0"]).arg(&f);
+    let ok = finishes(cmd, 20).is_some_and(|_| {
+        let mut cmd = tools.ffmpeg_cmd();
+        cmd.args(["-i"]).arg(&f).args(["-f", "lavfi", "-i", &format!("testsrc2=s={w}x{h}:r={fps:.3},format=yuv420p"), "-frames:v", "12", "-filter_complex", "[0:v]setpts=N/TB,settb=1[a];[1:v]setpts=N/TB,settb=1[b];[a][b]psnr=stats_file=-:shortest=1", "-f", "null", "-"]);
+        let v: Vec<f64> = finishes(cmd, 20).unwrap_or_default().split_whitespace().filter_map(|x| x.strip_prefix("psnr_avg:")).map(|x| x.parse().unwrap_or(99.0)).collect();
+        v.len() == 12 && v.iter().all(|p| *p > 20.0)
+    });
+    let _ = std::fs::remove_file(&f);
+    ok
+}
+
+/// What a command prints, if it ends well within `secs`. A stuck driver mustn't stop an export.
+fn finishes(mut cmd: std::process::Command, secs: u64) -> Option<String> {
+    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+    let mut out = child.stdout.take()?;
+    let read = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = out.read_to_string(&mut s);
+        s
+    });
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    loop {
+        match child.try_wait() {
+            Ok(Some(s)) => return s.success().then(|| read.join().unwrap_or_default()),
+            Ok(None) if std::time::Instant::now() < end => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+static CHIP_USED: AtomicBool = AtomicBool::new(false);
+static CHIP_OFF: AtomicBool = AtomicBool::new(false);
+
+/// H.264 settings for a finished video: the computer's video chip if it has one that works, else
+/// the processor.
+pub fn video_codec(tools: &Tools, w: u32, h: u32, fps: f64) -> Vec<String> {
+    type Known = std::sync::Mutex<Option<std::collections::HashMap<(u32, u32, u64), Option<Vec<String>>>>>;
+    static KNOWN: Known = std::sync::Mutex::new(None);
+    if !CHIP_OFF.load(Ordering::Relaxed) && std::env::var_os("JOSHGRADE_NO_CHIP").is_none() {
+        let key = (w, h, (fps * 1000.0) as u64);
+        let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
+        let found = known.get_or_insert_with(Default::default).entry(key).or_insert_with(|| {
+            let mut cmd = crate::ffmpeg::command(&tools.ffmpeg);
+            cmd.args(["-hide_banner", "-encoders"]);
+            let list = finishes(cmd, 20).unwrap_or_default();
+            let fps = if fps > 1.0 { fps } else { 25.0 };
+            chips().iter().filter(|e| list.contains(&format!(" {e} "))).map(|e| chip_args(e, w, h, fps)).find(|a| chip_works(tools, a, (w, h), fps))
+        });
+        if let Some(a) = found {
+            CHIP_USED.store(true, Ordering::Relaxed);
+            return a.clone();
+        }
+    }
+    ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"].map(String::from).to_vec()
+}
+
+/// Runs an export; if it fails while the video chip was in use (a driver giving up half way, or
+/// another program holding the chip), once more on the processor alone.
+pub fn hardware_or_not<T>(mut f: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
+    CHIP_USED.store(false, Ordering::Relaxed);
+    match f() {
+        Err(Error::Other(_)) if CHIP_USED.load(Ordering::Relaxed) && !CHIP_OFF.swap(true, Ordering::Relaxed) => f(),
+        r => r,
     }
 }
 
@@ -130,6 +214,10 @@ pub fn export(
     cancel: &AtomicBool,
     mut progress: impl FnMut(f32),
 ) -> Result<PathBuf, Error> {
+    hardware_or_not(|| export_once(tools, clips, opts, out, cancel, &mut progress))
+}
+
+fn export_once(tools: &Tools, clips: &[EditClip], opts: &ExportOptions, out: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<PathBuf, Error> {
     let mut infos = Vec::new();
     for c in clips {
         let info = match &c.info {
@@ -176,7 +264,7 @@ pub fn export(
         for (k, s) in segs.iter().enumerate() {
             let (v, a) = (format!("v{i}_{k}"), format!("a{i}_{k}"));
             if info.has_video {
-                let form = crate::tone::of(tools, Path::new(&c.path)).bring(&format!("{w}:{h}:force_original_aspect_ratio=decrease"), &format!("pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps_str},"), opts.lut.is_some())?;
+                let form = crate::tone::of(tools, Path::new(&c.path)).bring(&format!("{w}:{h}:force_original_aspect_ratio=decrease"), &format!("pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps_str},"))?;
                 graph.push_str(&format!("[sv{i}_{k}]trim=start={:.4}:end={:.4},setpts=PTS-STARTPTS,{form}[{v}];", s.start, s.end));
             } else {
                 graph.push_str(&format!("color=c=black:s={w}x{h}:r={fps_str}:d={:.4},format=yuv420p,{}[{v}];", s.len(), crate::tone::TAG));
@@ -231,7 +319,7 @@ pub fn export(
     cmd.args(video_codec(tools, w, h, fps));
     cmd.args(["-pix_fmt", "yuv420p"]).args(crate::tone::LABEL).args(["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"]);
     cmd.arg(out);
-    let r = run_with_progress(cmd, total, cancel, &mut progress);
+    let r = run_with_progress(cmd, total, cancel, progress);
     let _ = std::fs::remove_file(&tmp);
     if r.is_err() {
         let _ = std::fs::remove_file(out);
@@ -353,7 +441,7 @@ pub fn frame_rgb(tools: &Tools, input: &Path, t: f64, max_side: u32) -> Result<(
     let out = cmd
         .arg("-i")
         .arg(input)
-        .args(["-frames:v", "1", "-vf", &format!("scale={w}:{h}{}", crate::tone::of(tools, input).read()), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
+        .args(["-frames:v", "1", "-vf", &crate::tone::of(tools, input).rgb(&format!("{w}:{h}"))?, "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])
         .output()?;
     if out.stdout.len() < (w * h * 3) as usize {
         return Err(Error::Other(format!("couldn't read a frame from {}", ffmpeg::file_name(input))));
@@ -363,7 +451,7 @@ pub fn frame_rgb(tools: &Tools, input: &Path, t: f64, max_side: u32) -> Result<(
 
 /// One frame as a JPEG, through a .cube if given: the same colour path as an export.
 pub fn frame_jpeg(tools: &Tools, input: &Path, t: f64, width: u32, cube: Option<&Path>) -> Result<Vec<u8>, Error> {
-    let form = crate::tone::of(tools, input).bring(&format!("{width}:-2"), "", cube.is_some())?;
+    let form = crate::tone::of(tools, input).bring(&format!("{width}:-2"), "")?;
     let lut = cube.map(|c| format!(",{}", crate::tone::lut(&c.to_string_lossy()))).unwrap_or_default();
     let mut cmd = tools.ffmpeg_cmd();
     if t > 0.0 {

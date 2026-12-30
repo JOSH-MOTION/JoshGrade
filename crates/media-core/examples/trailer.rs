@@ -24,7 +24,7 @@ fn main() {
         let st = media_core::templates::layout(media_core::templates::template(&a[4]).unwrap(), 1920, 1080, 1.0);
         let cues = media_core::captions::build_cues(&media_core::captions::spread_crammed(&w), &st);
         let style = media_core::captions::TemplateStyle { template: a[4].clone(), scale: 1.0, position: String::new() };
-        println!("{:?}", media_core::captions::burn_template(&t, Path::new(&a[2]), &cues, &style, Some(Path::new(&a[5])), Path::new(&a[6])));
+        println!("{:?}", media_core::captions::burn_template(&t, Path::new(&a[2]), &cues, &style, Some(Path::new(&a[5])), Path::new(&a[6]), &Default::default(), &mut |_| {}));
     } else if a[1] == "proxy" {
         // proxy VIDEO CACHE_DIR
         println!("{:?}", media_core::proxy::ensure_proxy(&t, Path::new(&a[2]), Path::new(&a[3]), false, &Default::default(), &mut |_| {}));
