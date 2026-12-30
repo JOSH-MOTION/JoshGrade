@@ -14,7 +14,7 @@ class H(http.server.SimpleHTTPRequestHandler):
         if not os.path.isfile(p): return self.send_error(404)
         n = os.path.getsize(p); m = re.match(r"bytes=(\d+)-(\d*)", self.headers.get("Range", ""))
         a, b = (int(m[1]), int(m[2] or n - 1)) if m else (0, n - 1)
-        self.send_response(206 if m else 200); self.send_header("Content-Type", "video/webm" if p.endswith("webm") else "video/mp4"); self.send_header("Accept-Ranges", "bytes")
+        self.send_response(206 if m else 200); self.send_header("Content-Type", "image/jpeg" if p.endswith("jpg") else "audio/mpeg" if p.endswith("mp3") else "video/webm" if p.endswith("webm") else "video/mp4"); self.send_header("Accept-Ranges", "bytes")
         self.send_header("Access-Control-Allow-Origin", "*")
         if m: self.send_header("Content-Range", f"bytes {a}-{b}/{n}")
         self.send_header("Content-Length", str(b - a + 1)); self.end_headers()

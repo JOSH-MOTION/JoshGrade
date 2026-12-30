@@ -292,11 +292,26 @@ fn luts(t: &Tools, scene: &Scene, seen: &BTreeMap<usize, Watch>, spec: &mut Rend
             continue;
         };
         let path = &scene.sources[i].path;
+        if media_core::fx::is_picture(path) {
+            spec.luts.push(None);
+            continue;
+        }
         if !made.0.contains_key(path) {
             let f = jobs::write_cube(&file_cube(t, scene, seen, spec.main, i, g)?)?;
             made.0.insert(path.clone(), f.to_string_lossy().into_owned());
         }
         spec.luts.push(made.0.get(path).cloned());
+    }
+    for o in spec.overs.iter_mut().filter(|o| !media_core::fx::is_picture(&o.path)) {
+        if cancel.load(Ordering::Relaxed) {
+            return Err("cancelled".into());
+        }
+        if !made.0.contains_key(&o.path) {
+            let clip = [EditClip { path: o.path.clone(), info: Some(o.info.clone()), keep: vec![] }];
+            let c = grade_core::lut::cube_string(&jobs::video_grade(t, &clip, g)?, 33, "JoshGrade video");
+            made.0.insert(o.path.clone(), jobs::write_cube(&c)?.to_string_lossy().into_owned());
+        }
+        o.lut = made.0.get(&o.path).cloned();
     }
     Ok(made)
 }
@@ -363,11 +378,96 @@ pub async fn cut_draft(app: AppHandle, state: CSt<'_>, scene: Scene, mut spec: R
     .await
 }
 
+/// Only the timeline, for Premiere Pro / DaVinci Resolve.
 #[tauri::command]
-pub async fn cut_save_xml(scene: Scene, cuts: Vec<Cut>, main: usize, dest: String) -> Result<String, String> {
+pub async fn cut_save_xml(scene: Scene, spec: RenderSpec, name: String, dest: String) -> Result<String, String> {
     blocking(move || {
-        std::fs::write(&dest, multicam::cut_xml(&scene, &cuts, main)).map_err(|e| e.to_string())?;
+        std::fs::write(&dest, multicam::timeline_xml(&scene, &spec, &name, &[])).map_err(|e| e.to_string())?;
         Ok(dest)
+    })
+    .await
+}
+
+/// A folder for Premiere Pro / DaVinci Resolve: timeline, see-through captions and names, SRT.
+#[tauri::command]
+pub fn job_premiere(app: AppHandle, scene: Scene, spec: RenderSpec, png: bool, out_dir: String, name: String) -> u64 {
+    let f = fonts(&app);
+    jobs::start(&app, "premiere", format!("For Premiere – {name}"), move |ctx| {
+        let t = tools()?;
+        let mut dir = Path::new(&out_dir).join(format!("{name} for Premiere"));
+        let mut k = 2;
+        while dir.exists() {
+            dir = Path::new(&out_dir).join(format!("{name} for Premiere {k}"));
+            k += 1;
+        }
+        multicam::premiere(&t, &scene, &spec, png, f.as_deref(), &dir, &name, &ctx.cancel, &mut |p, s| ctx.progress(p, Some(s.into())))
+            .map(|v| v.iter().map(|p| p.to_string_lossy().into_owned()).collect())
+            .map_err(|e| {
+                // nothing half made is left behind
+                let _ = std::fs::remove_dir_all(&dir);
+                e.to_string()
+            })
+    })
+}
+
+/// The captions of one video as a see-through video of the same size, speed and length.
+#[tauri::command]
+pub fn job_caption_clear(app: AppHandle, path: String, captions: multicam::Captions, png: bool, dest: String) -> u64 {
+    let f = fonts(&app);
+    let title = format!("Captions for Premiere – {}", ffmpeg::file_name(Path::new(&path)));
+    jobs::start(&app, "premiere", title, move |ctx| {
+        let t = tools()?;
+        let i = ffmpeg::probe(&t, Path::new(&path)).map_err(|e| e.to_string())?;
+        let tpl = media_core::templates::template(&captions.template).ok_or("Unknown caption design.")?;
+        let ok = i.has_video && i.fps() > 1.0;
+        let (w, h) = if i.has_video { (i.width, i.height) } else { (1920, 1080) };
+        let (fps, fps_s) = if ok { (i.fps(), format!("{}/{}", i.fps_num, i.fps_den)) } else { (25.0, "25/1".into()) };
+        let ass = media_core::templates::to_ass(&captions.cues, tpl, &media_core::templates::RenderOpts { width: w, height: h, scale: if captions.scale > 0.0 { captions.scale } else { 1.0 }, position: captions.position.clone() });
+        let out = Path::new(&dest);
+        multicam::clear_video(&t, &ass, (w, h), &fps_s, (i.duration * fps).round().max(1.0) as usize, png, f.as_deref(), out, &ctx.cancel, &mut |p| ctx.progress(p, Some("Making the captions…".into()))).map_err(|e| e.to_string())?;
+        // the same captions as text beside it, to change in Premiere itself
+        let srt = out.with_extension("srt");
+        std::fs::write(&srt, media_core::captions::to_srt(&captions.cues)).map_err(|e| e.to_string())?;
+        Ok(vec![dest.clone(), srt.to_string_lossy().into_owned()])
+    })
+}
+
+#[derive(serde::Serialize)]
+pub struct Media {
+    path: String,
+    kind: &'static str,
+    info: Option<media_core::ffmpeg::MediaInfo>,
+}
+
+/// Clips, pictures and sound for the Project panel. Files that can't be read are left out.
+#[tauri::command]
+pub async fn project_media(paths: Vec<String>) -> Result<Vec<Media>, String> {
+    blocking(move || {
+        let t = tools()?;
+        Ok(paths
+            .into_iter()
+            .filter_map(|p| {
+                let mut i = ffmpeg::probe(&t, Path::new(&p)).ok()?;
+                let photo = media_core::fx::is_picture(&p);
+                if photo {
+                    (i.duration, i.has_audio) = (0.0, false);
+                }
+                let kind = if photo { "photo" } else if i.has_video { "video" } else if i.has_audio { "sound" } else { return None };
+                Some(Media { path: p, kind, info: Some(i) })
+            })
+            .collect())
+    })
+    .await
+}
+
+/// A small picture of a clip, for the timeline and the Project panel.
+#[tauri::command]
+pub async fn clip_thumb(path: String, time: f64) -> Result<String, String> {
+    use base64::Engine;
+    blocking(move || {
+        let t = tools()?;
+        let j = media_core::edit::frame_jpeg(&t, Path::new(&path), time, 160, None).map_err(|e| e.to_string())?;
+        Ok(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(j)))
     })
     .await
 }

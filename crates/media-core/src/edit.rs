@@ -348,9 +348,11 @@ pub fn frame_rgb(tools: &Tools, input: &Path, t: f64, max_side: u32) -> Result<(
     let info = ffmpeg::probe(tools, input)?;
     let s = max_side as f64 / info.width.max(info.height).max(1) as f64;
     let (w, h) = (((info.width as f64 * s).round() as u32).max(2) / 2 * 2, ((info.height as f64 * s).round() as u32).max(2) / 2 * 2);
-    let out = tools
-        .ffmpeg_cmd()
-        .args(["-ss", &format!("{:.3}", t.max(0.0))])
+    let mut cmd = tools.ffmpeg_cmd();
+    if t > 0.0 {
+        cmd.args(["-ss", &format!("{t:.3}")]); // a photo can't be asked for a moment, not even the first
+    }
+    let out = cmd
         .arg("-i")
         .arg(input)
         .args(["-frames:v", "1", "-vf", &format!("scale={w}:{h}"), "-f", "rawvideo", "-pix_fmt", "rgb24", "-"])

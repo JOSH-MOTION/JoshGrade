@@ -61,6 +61,10 @@ fn main() {
                     println!("{}", serde_json::to_string(&listen(&t, &s, v["main"].as_u64().unwrap() as usize, &p, &never)).unwrap());
                 }
                 "lower" => println!("{}", serde_json::to_string(&media_core::lower::layout(&serde_json::from_value(v["lower"].clone()).unwrap(), v["width"].as_u64().unwrap() as u32, v["height"].as_u64().unwrap() as u32)).unwrap()),
+                "premiere" => {
+                    let png = v["png"].as_bool().unwrap_or(false);
+                    for f in premiere(&t, &s, &serde_json::from_value(v["spec"].clone()).unwrap(), png, None, Path::new(&a[4]), "Test", &never, &mut |_, _| {}).unwrap() { println!("{}", f.display()); }
+                }
                 _ => {
                     let c: Vec<Cut> = serde_json::from_value(v["cuts"].clone()).unwrap();
                     std::fs::write(&a[4], cut_xml(&s, &c, v["main"].as_u64().unwrap() as usize)).unwrap();

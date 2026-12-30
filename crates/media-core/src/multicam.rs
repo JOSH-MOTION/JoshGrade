@@ -10,6 +10,7 @@
 //!
 //! Nothing is thrown away: removed parts are listed with the reason and can be put back.
 
+use crate::fx::{self, Op};
 use crate::edit::{filter_path, run_with_progress, video_codec, voice_chain, LOUDNESS};
 use crate::ffmpeg::{self, MediaInfo, Tools};
 use crate::lower::{self, Lower};
@@ -715,6 +716,22 @@ pub struct Cut {
     /// Something to look at: the picture has trouble here but was kept.
     #[serde(default)]
     pub note: Option<String>,
+    /// The effects as the app keeps them; the engine only hands them back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fx: Vec<serde_json::Value>,
+    /// The same effects as steps to draw (see `fx`), filled in for an export.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ops: Vec<Op>,
+    /// How this shot comes in over the one before.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub into: Option<Enter>,
+}
+
+/// A transition: it takes the first `len` seconds of the shot.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Enter {
+    pub kind: String,
+    pub len: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -997,7 +1014,7 @@ pub fn plan(scene: &Scene, watched: &BTreeMap<usize, Watch>, sound: &[(f64, Vec<
                 while y < j && !joint[y] {
                     y += 1;
                 }
-                out.cuts.push(Cut { start: time(kept[x]), end: time(kept[y - 1] + 1).min(b), camera: c, focus: None, note: None });
+                out.cuts.push(Cut { start: time(kept[x]), end: time(kept[y - 1] + 1).min(b), camera: c, focus: None, note: None, fx: vec![], ops: vec![], into: None });
                 x = y;
             }
         }
@@ -1119,7 +1136,49 @@ pub struct RenderSpec {
     pub captions: Option<Captions>,
     /// A .cube file for each cut (same order), or empty.
     pub luts: Vec<Option<String>>,
+    /// Pictures shown over the shots (track V2), in the finished video's time.
+    pub overs: Vec<Over>,
+    /// Music and other sound under the video.
+    pub tracks: Vec<Track>,
     pub draft: bool,
+}
+
+/// A clip or a photo that covers the shots for a while; the sound goes on under it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Over {
+    pub path: String,
+    pub info: MediaInfo,
+    /// Where it begins in its own file.
+    #[serde(default)]
+    pub from: f64,
+    pub start: f64,
+    pub len: f64,
+    #[serde(default)]
+    pub ops: Vec<Op>,
+    #[serde(default)]
+    pub lut: Option<String>,
+    /// Loudness of its own sound (0 = silent).
+    #[serde(default)]
+    pub vol: f64,
+}
+
+/// A piece of music, or any sound of its own.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Track {
+    pub path: String,
+    pub info: MediaInfo,
+    #[serde(default)]
+    pub from: f64,
+    pub start: f64,
+    pub len: f64,
+    pub vol: f64,
+    #[serde(default)]
+    pub fade_in: f64,
+    #[serde(default)]
+    pub fade_out: f64,
+    /// Goes down by itself while someone speaks.
+    #[serde(default)]
+    pub duck: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -1132,23 +1191,24 @@ pub struct Captions {
 }
 
 pub fn size(scene: &Scene, spec: &RenderSpec) -> (u32, u32) {
-    let big = scene.sources.iter().filter(|s| s.camera == Some(spec.main)).map(|s| s.info.width.max(s.info.height)).max().unwrap_or(1920);
+    let big = scene.sources.iter().filter(|s| s.camera == Some(spec.main) && !fx::is_picture(&s.path)).map(|s| s.info.width.max(s.info.height)).max().unwrap_or(1920);
     let (l, s) = if spec.draft { (960, 540) } else if big >= 3840 { (3840, 2160) } else if big >= 1900 { (1920, 1080) } else { (1280, 720) };
     if spec.tall { (s.min(1080), l.min(1920)) } else { (l, s) }
 }
 
 /// Pieces of sound for the finished video: (source or silence, shared start, length), in order.
-fn sound_pieces(scene: &Scene, spec: &RenderSpec, n_frames: &[usize], fps: f64) -> Vec<(Option<usize>, f64, f64)> {
-    let mut v: Vec<(Option<usize>, f64, f64)> = Vec::new();
+fn sound_pieces(scene: &Scene, spec: &RenderSpec, n_frames: &[usize], fps: f64) -> Vec<(Option<usize>, f64, f64, String)> {
+    let mut v: Vec<(Option<usize>, f64, f64, String)> = Vec::new();
     for (c, n) in spec.cuts.iter().zip(n_frames) {
+        let af = fx::sound(&c.ops);
         let (mut t, end) = (c.start, c.start + *n as f64 / fps);
         while t < end - 1e-6 {
             let e = scene.next_edge(t).min(end);
             let s = scene.sound(spec.main, t + 1e-4);
             match v.last_mut() {
                 // runs straight on from the last piece: one piece, no seam under a camera change
-                Some(l) if l.0 == s && (l.1 + l.2 - t).abs() < 0.6 / fps => l.2 += e - t,
-                _ => v.push((s, t, e - t)),
+                Some(l) if l.0 == s && l.3 == af && (l.1 + l.2 - t).abs() < 0.6 / fps => l.2 += e - t,
+                _ => v.push((s, t, e - t, af.clone())),
             }
             t = e;
         }
@@ -1181,8 +1241,8 @@ pub fn render(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Pa
         return Err(Error::Other("There is nothing to export: every part was removed.".into()));
     }
     let (w, h) = size(scene, spec);
-    let lead = scene.shot(spec.main, spec.cuts[0].start).or_else(|| scene.sources.iter().position(|s| s.camera == Some(spec.main))).or_else(|| scene.sources.iter().position(|s| s.camera.is_some())).ok_or_else(|| Error::Other("No camera clips.".into()))?;
-    let info = &scene.sources[lead].info;
+    // same choice as the timeline for Premiere, so both have the same frames
+    let info = &lead(scene, spec.main).ok_or_else(|| Error::Other("No camera clips.".into()))?.info;
     // slow-motion files don't set the speed of the whole video
     let ok = info.fps() > 1.0 && info.fps() < 61.0;
     let (fps, fps_s) = if spec.draft { (25.0, "25".to_string()) } else if ok { (info.fps(), format!("{}/{}", info.fps_num, info.fps_den)) } else { (25.0, "25".into()) };
@@ -1202,6 +1262,62 @@ pub fn render(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Pa
         let _ = std::fs::remove_file(out);
     }
     r.map(|_| out.to_path_buf())
+}
+
+/// One picture source for a piece of the video, with everything that is done to it.
+struct Shown<'a> {
+    path: &'a str, // empty = black
+    at: f64,
+    rate: f64,
+    end: f64,
+    focus: f32,
+    ops: &'a [Op],
+    lut: Option<&'a str>,
+}
+
+fn shown<'a>(scene: &'a Scene, i: usize, t: f64, c: &'a Cut, lut: Option<&'a str>) -> Shown<'a> {
+    let s = &scene.sources[i];
+    Shown { path: &s.path, at: s.at(t), rate: s.rate, end: s.info.duration, focus: c.focus.unwrap_or(0.5), ops: &c.ops, lut }
+}
+
+impl<'a> Shown<'a> {
+    fn black(focus: Option<f32>, ops: &'a [Op]) -> Shown<'a> {
+        Shown { path: "", at: 0.0, rate: 1.0, end: 0.0, focus: focus.unwrap_or(0.5), ops, lut: None }
+    }
+    /// Adds the input to the command and gives its filters, ending in `[out];`.
+    #[allow(clippy::too_many_arguments)]
+    fn graph(&self, cmd: &mut std::process::Command, inputs: &mut usize, (w, h): (u32, u32), fps: f64, fps_s: &str, secs: f64, at: &fx::At, work: &Path, tag: &str, out: &str) -> Result<String, Error> {
+        let i = *inputs;
+        *inputs += 1;
+        let photo = fx::is_picture(self.path);
+        let fit = fx::find(self.ops, "fit").is_some();
+        let x = self.focus;
+        let size = if fit {
+            format!("scale={w}:{h}:force_original_aspect_ratio=decrease:flags=bicubic,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2:black")
+        } else {
+            format!("scale={w}:{h}:force_original_aspect_ratio=increase:flags=bicubic,crop={w}:{h}:'max(0,min(iw-ow,iw*{x:.4}-ow/2))':(ih-oh)/2")
+        };
+        let mut f = if self.path.is_empty() {
+            cmd.args(["-f", "lavfi", "-t", &format!("{:.4}", secs + 0.5), "-i", &format!("color=c=black:s={w}x{h}:r={fps_s}")]);
+            "format=yuv420p,setsar=1".to_string()
+        } else if photo {
+            // the picture is made the right size once, then repeated
+            cmd.arg("-i").arg(std::path::absolute(self.path)?);
+            format!("{size},setsar=1,format=yuv420p,loop=-1:1:0,setpts=N/({fps_s})/TB,fps={fps_s},trim=duration={:.4}", secs + 0.5)
+        } else {
+            // past the end of a file its last picture is held
+            let from = if self.end > 0.3 { self.at.min(self.end - 0.2) } else { self.at }.max(0.0);
+            cmd.args(["-ss", &format!("{from:.4}"), "-t", &format!("{:.4}", (secs + 0.5) * self.rate)]).arg("-i").arg(std::path::absolute(self.path)?);
+            format!("setpts=(PTS-STARTPTS)/{:.9},fps={fps_s},{size},setsar=1,format=yuv420p,tpad=stop_mode=clone:stop_duration={:.3}", self.rate, secs + 2.0)
+        };
+        if let Some(l) = self.lut {
+            f.push_str(&format!(",lut3d=file='{}':interp=tetrahedral,format=yuv420p", filter_path(l)));
+        }
+        let mut g = format!("[{i}:v:0]{f}[{out}a];");
+        let _ = fps;
+        g.push_str(&fx::graph(self.ops, (w, h), at, work, tag, &format!("{out}a"), out)?);
+        Ok(g)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1224,42 +1340,71 @@ fn pieces(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Path>,
     let mut list = String::new();
     let mut done = 0usize;
     let all: usize = nf.iter().sum();
+    let q = |t: f64| (t.max(0.0) * fps).round() as usize;
+    let overs: Vec<(usize, usize, &Over)> = spec.overs.iter().map(|o| (q(o.start), q(o.start + o.len), o)).filter(|o| o.1 > o.0).collect();
+    let starts: Vec<usize> = nf.iter().scan(0, |a, n| { let s = *a; *a += n; Some(s) }).collect();
     for (k, (c, n)) in spec.cuts.iter().zip(nf).enumerate() {
+        // frames the transition takes at the beginning of this shot
+        let trans = c.into.as_ref().map(|t| q(t.len).min(*n)).unwrap_or(0);
         // a shot can run over two files of the same camera (cameras split long recordings)
         let (mut t, mut left, mut part) = (c.start, *n, 0);
         while left > 0 {
+            let f0 = n - left;
             let here = scene.shot(c.camera, t + 0.25 / fps).or_else(|| scene.shot(c.camera, t + 1.0 / fps));
             let room = here.map(|i| ((scene.sources[i].to - t) * fps).round().max(1.0) as usize).unwrap_or(left);
             // a gap of a few frames between two files is held on the last picture
-            let take = if left.saturating_sub(room) < 6 { left } else { room.min(left) };
+            let mut take = if left.saturating_sub(room) < 6 { left } else { room.min(left) };
+            // a new piece where something laid over begins or ends, and where the transition is over
+            let over = overs.iter().rev().find(|o| o.0 <= done && o.1 > done);
+            for e in overs.iter().flat_map(|o| [o.0, o.1]).chain([starts[k] + trans]) {
+                if e > done && e < done + take {
+                    take = e - done;
+                }
+            }
             let name = format!("v{k}_{part}.mp4");
             let mut cmd = tools.ffmpeg_cmd();
             cmd.arg("-y");
-            let mut vf = String::new();
-            if let Some(i) = here {
-                let s = &scene.sources[i];
-                cmd.args(["-ss", &format!("{:.4}", s.at(t)), "-t", &format!("{:.4}", (take as f64 / fps + 0.5) * s.rate)]).arg("-i").arg(&s.path);
-                let x = c.focus.unwrap_or(0.5);
-                vf.push_str(&format!("setpts=(PTS-STARTPTS)/{:.9},fps={fps_s},scale={w}:{h}:force_original_aspect_ratio=increase:flags=bicubic,crop={w}:{h}:'max(0,min(iw-ow,iw*{x:.4}-ow/2))':(ih-oh)/2,setsar=1,format=yuv420p,tpad=stop_mode=clone:stop_duration=2", s.rate));
-                if let Some(Some(l)) = spec.luts.get(k) {
-                    vf.push_str(&format!(",lut3d=file='{}':interp=tetrahedral,format=yuv420p", filter_path(l)));
-                }
+            let secs = take as f64 / fps;
+            let mut g = String::new();
+            let mut inputs = 0;
+            if let Some((a, b, o)) = over {
+                let off = (done - a) as f64 / fps;
+                let s = Shown { path: &o.path, at: o.from + off, rate: 1.0, end: o.info.duration, focus: 0.5, ops: &o.ops, lut: o.lut.as_deref() };
+                g.push_str(&s.graph(&mut cmd, &mut inputs, (w, h), fps, fps_s, secs, &fx::At { from: done - a, of: b - a, fps }, work, &format!("{k}_{part}"), "pic")?);
             } else {
-                cmd.args(["-f", "lavfi", "-i", &format!("color=c=black:s={w}x{h}:r={fps_s}")]);
-                vf.push_str("format=yuv420p,setsar=1");
+                let lut = spec.luts.get(k).and_then(|l| l.as_deref());
+                // inside a transition the whole of it is made, and this piece taken out of it
+                let inside = f0 < trans;
+                let (t0, from, secs) = if inside { (c.start, 0, (trans.max(f0 + take)) as f64 / fps) } else { (t, f0, secs) };
+                let here = if inside { scene.shot(c.camera, t0 + 0.25 / fps).or(here) } else { here };
+                let s = here.map(|i| shown(scene, i, t0, c, lut)).unwrap_or(Shown::black(c.focus, &c.ops));
+                g.push_str(&s.graph(&mut cmd, &mut inputs, (w, h), fps, fps_s, secs, &fx::At { from, of: *n, fps }, work, &format!("{k}_{part}"), "now")?);
+                if inside {
+                    let kind = fx::transition(&c.into.as_ref().unwrap().kind);
+                    // the shot before runs on underneath; before the first one there is black
+                    let p = k.checked_sub(1).map(|k| &spec.cuts[k]);
+                    let was = p.and_then(|p| Some(shown(scene, scene.shot(p.camera, p.end - 0.5 / fps)?, p.end, p, spec.luts.get(k - 1).and_then(|l| l.as_deref())))).unwrap_or(Shown::black(None, &[]));
+                    let of = if k > 0 { nf[k - 1] } else { 1 };
+                    g.push_str(&was.graph(&mut cmd, &mut inputs, (w, h), fps, fps_s, trans as f64 / fps, &fx::At { from: of, of, fps }, work, &format!("{k}_{part}p"), "was")?);
+                    g.push_str(&format!("[was]trim=end_frame={trans},settb=AVTB,fps={fps_s}[wa];[now]settb=AVTB,fps={fps_s}[no];[wa][no]xfade=transition={kind}:duration={:.6}:offset=0,trim=start_frame={f0},setpts=PTS-STARTPTS,fps={fps_s},format=yuv420p[pic];", trans as f64 / fps));
+                } else {
+                    g.push_str("[now]null[pic];");
+                }
             }
+            let mut vf = Vec::new();
             let at = done as f64 / fps;
-            let shown = spec.lowers.iter().any(|l| l.start < at + take as f64 / fps && l.start + l.len + 1.0 > at);
-            if shown {
+            if spec.lowers.iter().any(|l| l.start < at + secs && l.start + l.len + 1.0 > at) {
                 let a = format!("l{k}_{part}.ass");
                 std::fs::write(work.join(&a), crate::kinetic::to_ass(&[], w, h) + &lower::to_ass_events(&spec.lowers, w, h, at))?;
-                vf.push_str(&format!(",ass={a}:fontsdir='{}'", filter_path(&fd.to_string_lossy())));
+                vf.push(format!("ass={a}:fontsdir='{}'", filter_path(&fd.to_string_lossy())));
             }
-            if caps.is_some_and(|c| c.0.cues.iter().any(|c| c.start < at + take as f64 / fps && c.end > at)) {
+            if caps.is_some_and(|c| c.0.cues.iter().any(|c| c.start < at + secs && c.end > at)) {
                 // frames are counted in whole steps here (one tick = one frame), so nothing is rounded
-                vf.push_str(&format!(",setpts=PTS-STARTPTS+{done},ass=captions.ass:fontsdir='{}',setpts=PTS-STARTPTS,fps={fps_s}", filter_path(&fd.to_string_lossy())));
+                vf.push(format!("fps={fps_s},setpts=PTS-STARTPTS+{done},ass=captions.ass:fontsdir='{}',setpts=PTS-STARTPTS,fps={fps_s}", filter_path(&fd.to_string_lossy())));
             }
-            cmd.current_dir(work).args(["-an", "-sn", "-dn", "-vf", &vf, "-frames:v", &take.to_string()]).args(&codec);
+            vf.push("format=yuv420p".into());
+            g.push_str(&format!("[pic]{}[out]", vf.join(",")));
+            cmd.current_dir(work).args(["-filter_complex", &g, "-map", "[out]", "-an", "-sn", "-dn", "-frames:v", &take.to_string()]).args(&codec);
             // every piece encoded the same way, so they join without re-encoding
             cmd.args(["-pix_fmt", "yuv420p", "-bf", "0", "-video_track_timescale", "90000"]).arg(&name);
             let base = done as f32 / all as f32;
@@ -1281,7 +1426,7 @@ fn pieces(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Path>,
         }
     }
     let mut alist = String::new();
-    for (k, (s, t, d)) in snd.iter().enumerate() {
+    for (k, (s, t, d, own)) in snd.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err(Error::Cancelled);
         }
@@ -1294,7 +1439,7 @@ fn pieces(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Path>,
                 let s = &scene.sources[*i];
                 cmd.args(["-ss", &format!("{:.5}", s.at(*t)), "-t", &format!("{:.4}", d * s.rate + 0.2)]).arg("-i").arg(&s.path);
                 let drift = if (s.rate - 1.0).abs() > 1e-7 { format!("asetrate={:.3},aresample=48000,", 48000.0 * s.rate) } else { String::new() };
-                format!("aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,{drift}{}apad,atrim=end_sample={samples},afade=t=in:d={fade:.4},afade=t=out:st={:.4}:d={fade:.4}", clean.get(i).map(String::as_str).unwrap_or(""), d - fade)
+                format!("aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,{drift}{}{own}apad,atrim=end_sample={samples},afade=t=in:d={fade:.4},afade=t=out:st={:.4}:d={fade:.4}", clean.get(i).map(String::as_str).unwrap_or(""), d - fade)
             }
             None => {
                 cmd.args(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]);
@@ -1311,18 +1456,66 @@ fn pieces(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Path>,
     let out_abs = if out.is_absolute() { out.to_path_buf() } else { std::env::current_dir()?.join(out) };
     let mut cmd = tools.ffmpeg_cmd();
     cmd.current_dir(work).args(["-y", "-f", "concat", "-safe", "0", "-i", "v.txt", "-f", "concat", "-safe", "0", "-i", "a.txt"]);
-    cmd.args(["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-af", LOUDNESS, "-c:a", "aac", "-b:a", if spec.draft { "128k" } else { "256k" }, "-ar", "48000", "-t", &format!("{total:.4}"), "-movflags", "+faststart"]).arg(&out_abs);
+    // the shots' own volume and fades come after levelling, or levelling would undo them
+    let shots: Vec<(f64, f64, &[Op])> = spec.cuts.iter().zip(nf).zip(&starts).map(|((c, n), s)| (*s as f64 / fps, *n as f64 / fps, &c.ops[..])).collect();
+    let mut main = LOUDNESS.to_string();
+    if let Some(v) = fx::volume(&shots) {
+        main.push(',');
+        main.push_str(&v);
+    }
+    let more: Vec<Track> = spec.tracks.iter().cloned().chain(spec.overs.iter().filter(|o| o.vol > 0.0 && o.info.has_audio).map(|o| Track { path: o.path.clone(), info: o.info.clone(), from: o.from, start: o.start, len: o.len, vol: o.vol, fade_in: 0.05, fade_out: 0.05, duck: false })).filter(|t| t.vol > 0.0 && t.info.has_audio && t.start < total && t.len > 0.05).collect();
+    if more.is_empty() {
+        cmd.args(["-map", "0:v:0", "-map", "1:a:0", "-af", &main]);
+    } else {
+        let ducks = more.iter().filter(|t| t.duck).count();
+        let mut g = format!("[1:a]{main},aformat=sample_fmts=fltp:channel_layouts=stereo,asplit={}[v0]{};", ducks + 1, (0..ducks).map(|i| format!("[key{i}]")).collect::<String>());
+        let mut mix = String::from("[v0]");
+        let mut duck = 0;
+        for (i, t) in more.iter().enumerate() {
+            let len = t.len.min(total - t.start).min((t.info.duration - t.from).max(0.05));
+            cmd.args(["-ss", &format!("{:.4}", t.from), "-t", &format!("{:.4}", len + 0.2)]).arg("-i").arg(std::path::absolute(&t.path)?);
+            let mut f = format!("[{}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,loudnorm=I=-18:TP=-2:LRA=11,aresample=48000,atrim=duration={len:.4},volume={:.4}", i + 2, t.vol.clamp(0.0, 4.0));
+            if t.fade_in > 0.0 {
+                f.push_str(&format!(",afade=t=in:d={:.3}", t.fade_in.min(len)));
+            }
+            if t.fade_out > 0.0 {
+                f.push_str(&format!(",afade=t=out:st={:.3}:d={:.3}", (len - t.fade_out).max(0.0), t.fade_out.min(len)));
+            }
+            let late = (t.start.max(0.0) * 1000.0).round() as u64;
+            f.push_str(&format!(",adelay={late}|{late},apad,atrim=duration={total:.4}"));
+            if t.duck {
+                f.push_str(&format!("[m{i}];[m{i}][key{duck}]sidechaincompress=threshold=0.03:ratio=5:attack=40:release=700"));
+                duck += 1;
+            }
+            g.push_str(&format!("{f}[t{i}];"));
+            mix.push_str(&format!("[t{i}]"));
+        }
+        g.push_str(&format!("{mix}amix=inputs={}:duration=first:normalize=0,alimiter=limit=0.89:level=0:latency=1[aout]", more.len() + 1));
+        cmd.args(["-filter_complex", &g, "-map", "0:v:0", "-map", "[aout]"]);
+    }
+    cmd.args(["-c:v", "copy", "-c:a", "aac", "-b:a", if spec.draft { "128k" } else { "256k" }, "-ar", "48000", "-t", &format!("{total:.4}"), "-movflags", "+faststart"]).arg(&out_abs);
     run_with_progress(cmd, total, cancel, &mut |p| progress(0.97 + 0.03 * p))
+}
+
+/// The clip that decides the size and speed of the finished timeline.
+fn lead(scene: &Scene, main: usize) -> Option<&Source> {
+    let ok = |s: &&Source| s.camera.is_some() && !fx::is_picture(&s.path);
+    scene.sources.iter().filter(ok).find(|s| s.camera == Some(main) && s.info.fps() > 1.0 && s.info.fps() < 61.0).or(scene.sources.iter().find(ok))
 }
 
 /// The cut as a timeline for Premiere Pro or DaVinci Resolve: shots on V1, sound on A1.
 pub fn cut_xml(scene: &Scene, cuts: &[Cut], main: usize) -> String {
-    let lead = scene.sources.iter().find(|s| s.camera == Some(main) && s.info.fps() > 1.0 && s.info.fps() < 61.0).or(scene.sources.iter().find(|s| s.camera.is_some()));
-    let Some(lead) = lead else { return String::new() };
+    timeline_xml(scene, &RenderSpec { cuts: cuts.to_vec(), main, ..Default::default() }, "JoshGrade Auto cut", &[])
+}
+
+/// The whole timeline: shots on V1, what is laid over them on V2, then the see-through files
+/// (names, captions) on the tracks above; sound on A1, music from A2.
+pub fn timeline_xml(scene: &Scene, spec: &RenderSpec, title: &str, clear: &[MediaInfo]) -> String {
+    let Some(lead) = lead(scene, spec.main) else { return String::new() };
     let fps = if lead.info.fps() > 1.0 { lead.info.fps() } else { 25.0 };
-    let cuts = &snap(cuts, fps)[..];
+    let cuts = &snap(&spec.cuts, fps)[..];
     let nf = frames(cuts, fps);
-    let spec = RenderSpec { cuts: cuts.to_vec(), main, ..Default::default() };
+    let spec = &RenderSpec { cuts: cuts.to_vec(), ..spec.clone() };
     let mut video = Vec::new();
     let mut at = 0usize;
     for (c, n) in cuts.iter().zip(&nf) {
@@ -1340,7 +1533,7 @@ pub fn cut_xml(scene: &Scene, cuts: &[Cut], main: usize) -> String {
     }
     let mut audio = Vec::new();
     let mut t = 0.0;
-    for (s, a, d) in sound_pieces(scene, &spec, &nf, fps) {
+    for (s, a, d, _) in sound_pieces(scene, spec, &nf, fps) {
         let (x, y) = ((t * fps).round() as usize, ((t + d) * fps).round() as usize);
         if let Some(i) = s {
             if y > x {
@@ -1349,8 +1542,123 @@ pub fn cut_xml(scene: &Scene, cuts: &[Cut], main: usize) -> String {
         }
         t += d;
     }
-    let infos: Vec<&MediaInfo> = scene.sources.iter().map(|s| &s.info).collect();
-    crate::export::shots_xml("JoshGrade Auto cut", &infos, &lead.info, &video, &audio, at)
+    let mut infos: Vec<&MediaInfo> = scene.sources.iter().map(|s| &s.info).collect();
+    let (mut v, mut a) = (vec![video], vec![audio]);
+    let q = |t: f64| (t.max(0.0) * fps).round() as usize;
+    // things that overlap need a track of their own
+    let lay = |tracks: &mut Vec<Vec<crate::export::Shot>>, base: usize, x: crate::export::Shot| {
+        match tracks[base..].iter_mut().find(|t| t.iter().all(|y| y.1 + y.2 <= x.1 || y.1 >= x.1 + x.2)) {
+            Some(t) => t.push(x),
+            None => tracks.push(vec![x]),
+        }
+    };
+    for o in spec.overs.iter().filter(|o| q(o.start) < at) {
+        infos.push(&o.info);
+        let n = q(o.start + o.len).min(at) - q(o.start);
+        lay(&mut v, 1, (infos.len() - 1, q(o.start), n.max(1), o.from));
+        if o.vol > 0.0 && o.info.has_audio {
+            lay(&mut a, 1, (infos.len() - 1, q(o.start), n.max(1), o.from));
+        }
+    }
+    for t in spec.tracks.iter().filter(|t| q(t.start) < at) {
+        infos.push(&t.info);
+        lay(&mut a, 1, (infos.len() - 1, q(t.start), (q(t.start + t.len).min(at) - q(t.start)).max(1), t.from));
+    }
+    let mut over = vec![];
+    for c in clear {
+        infos.push(c);
+        over.push(infos.len() - 1);
+        v.push(vec![(infos.len() - 1, 0, at, 0.0)]);
+    }
+    for t in v.iter_mut().chain(a.iter_mut()) {
+        t.sort_by_key(|x| x.1);
+    }
+    let mut size = lead.info.clone();
+    // the timeline is as big as the video JoshGrade itself would export
+    (size.width, size.height) = self::size(scene, spec);
+    crate::export::shots_xml(title, &infos, &size, &v, &a, at, &over)
+}
+
+/// Captions or names alone on a see-through background, to lay over the video in Premiere Pro,
+/// DaVinci Resolve, Final Cut or CapCut. ProRes 4444, or PNG pictures in a .mov (`png`) for
+/// programs that show the first one on black.
+#[allow(clippy::too_many_arguments)]
+pub fn clear_video(tools: &Tools, ass: &str, (w, h): (u32, u32), fps_s: &str, frames: usize, png: bool, fonts: Option<&Path>, out: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<PathBuf, Error> {
+    let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or(std::env::current_dir()?);
+    let work = parent.join(format!(".joshgrade-text-{}-{}", std::process::id(), out.file_stem().and_then(|s| s.to_str()).unwrap_or("x")));
+    std::fs::create_dir_all(&work)?;
+    let fd = match fonts {
+        Some(p) => p.to_path_buf(),
+        None => {
+            crate::kinetic::write_fonts(&work)?;
+            work.clone()
+        }
+    };
+    std::fs::write(work.join("t.ass"), ass)?;
+    let mut cmd = tools.ffmpeg_cmd();
+    // drawn once on black and once on white: the difference is exactly how see-through each point
+    // is (the filter's own transparency is wrong for half-transparent boxes)
+    let ass = format!("format=gbrp,ass=t.ass:fontsdir='{}'", filter_path(&fd.to_string_lossy()));
+    let src = |c: &str| format!("color=c={c}:s={w}x{h}:r={fps_s}");
+    let vf = format!(
+        "{},{ass},split[b][b2];{},{ass}[w];[w][b2]blend=all_mode=difference,negate,extractplanes=g[a];[b]format=gbrap[c];[c][a]alphamerge,format=gbrap,unpremultiply=inplace=1,format={}[out]",
+        src("black"), src("white"), if png { "rgba" } else { "yuva444p10le" }
+    );
+    cmd.current_dir(&work).args(["-y", "-filter_complex", &vf, "-map", "[out]", "-frames:v", &frames.to_string()]);
+    if png {
+        cmd.args(["-c:v", "png", "-pred", "up", "-compression_level", "4"]);
+    } else {
+        cmd.args(["-c:v", "prores_ks", "-profile:v", "4444", "-alpha_bits", "16", "-qscale:v", "9", "-vendor", "apl0", "-pix_fmt", "yuva444p10le", "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709"]);
+    }
+    cmd.arg(if out.is_absolute() { out.to_path_buf() } else { std::env::current_dir()?.join(out) });
+    let fps = fps_s.split_once('/').and_then(|(a, b)| Some(a.parse::<f64>().ok()? / b.parse::<f64>().ok()?)).or(fps_s.parse().ok()).unwrap_or(25.0);
+    let r = run_with_progress(cmd, frames as f64 / fps, cancel, progress);
+    let _ = std::fs::remove_dir_all(&work);
+    if r.is_err() {
+        let _ = std::fs::remove_file(out);
+    }
+    r.map(|_| out.to_path_buf())
+}
+
+/// A folder to open in Premiere Pro or DaVinci Resolve: the timeline (.xml) with every clip in its
+/// place, the captions and names as see-through videos already on top, and the captions as .srt.
+#[allow(clippy::too_many_arguments)]
+pub fn premiere(tools: &Tools, scene: &Scene, spec: &RenderSpec, png: bool, fonts: Option<&Path>, dir: &Path, name: &str, cancel: &AtomicBool, progress: &mut dyn FnMut(f32, &str)) -> Result<Vec<PathBuf>, Error> {
+    if spec.cuts.is_empty() {
+        return Err(Error::Other("There is nothing on the timeline.".into()));
+    }
+    std::fs::create_dir_all(dir)?;
+    let l = lead(scene, spec.main).ok_or_else(|| Error::Other("No camera clips.".into()))?;
+    let ok = l.info.fps() > 1.0 && l.info.fps() < 61.0;
+    let (fps, fps_s) = if ok { (l.info.fps(), format!("{}/{}", l.info.fps_num, l.info.fps_den)) } else { (25.0, "25/1".into()) };
+    let total: usize = frames(&snap(&spec.cuts, fps), fps).iter().sum();
+    let (w, h) = size(scene, spec);
+    let mut texts: Vec<(&str, String)> = Vec::new();
+    if spec.lowers.iter().any(|l| !l.name.trim().is_empty()) {
+        texts.push(("names", crate::kinetic::to_ass(&[], w, h) + &lower::to_ass_events(&spec.lowers, w, h, 0.0)));
+    }
+    let mut made = Vec::new();
+    if let Some(c) = spec.captions.as_ref().filter(|c| !c.cues.is_empty()) {
+        if let Some(t) = crate::templates::template(&c.template) {
+            texts.push(("captions", crate::templates::to_ass(&c.cues, t, &crate::templates::RenderOpts { width: w, height: h, scale: if c.scale > 0.0 { c.scale } else { 1.0 }, position: c.position.clone() })));
+        }
+        let srt = dir.join(format!("{name} captions.srt"));
+        std::fs::write(&srt, crate::captions::to_srt(&c.cues))?;
+        made.push(srt);
+    }
+    let n = texts.len().max(1) as f32;
+    let mut clear = Vec::new();
+    for (i, (what, ass)) in texts.iter().enumerate() {
+        let out = dir.join(format!("{name} {what}.mov"));
+        clear_video(tools, ass, (w, h), &fps_s, total, png, fonts, &out, cancel, &mut |p| progress((i as f32 + p) / n * 0.98, if *what == "names" { "Making the names…" } else { "Making the captions…" }))?;
+        clear.push(ffmpeg::probe(tools, &out)?);
+        made.push(out);
+    }
+    let xml = dir.join(format!("{name}.xml"));
+    std::fs::write(&xml, timeline_xml(scene, spec, name, &clear))?;
+    made.insert(0, xml);
+    progress(1.0, "Done");
+    Ok(made)
 }
 
 // ------------------------------------------------------------------ checking an XML's sync

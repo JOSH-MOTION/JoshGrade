@@ -2980,6 +2980,7 @@ name = "media-core"
 version = "0.5.2"
 dependencies = [
  "grade-core",
+ "image",
  "rayon",
  "roxmltree",
  "rustfft",

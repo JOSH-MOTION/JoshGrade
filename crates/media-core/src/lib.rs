@@ -4,6 +4,7 @@ pub mod captions;
 pub mod edit;
 pub mod export;
 pub mod ffmpeg;
+pub mod fx;
 pub mod kinetic;
 pub mod landmarks;
 pub mod lower;

@@ -1,4 +1,5 @@
 import { ReactNode, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useThumb } from "./thumbs";
 
 export type TItem = {
   id: number;
@@ -9,6 +10,11 @@ export type TItem = {
   title?: string;
   flag?: boolean; // something to look at
   fixed?: boolean; // can be chosen, not dragged
+  /** Pictures along the block: the file, and the moment in it where the block begins. */
+  pics?: { path: string; from: number; still?: boolean };
+  fx?: boolean; // has effects on it
+  /** Comes in with a transition of this length. */
+  into?: { name: string; len: number };
 };
 export type TRow = {
   id: string;
@@ -18,6 +24,10 @@ export type TRow = {
   /** Loudness along the row instead of blocks. */
   levels?: { perSec: number; data: ArrayLike<number> };
   hint?: string; // shown when the row is empty
+  /** Short name of the track, such as V1. */
+  tag?: string;
+  /** The eye or loudspeaker at the front of the track. */
+  shown?: { on: boolean; set: (on: boolean) => void; kind: "eye" | "sound" };
   /** Double click on an empty place. */
   onAdd?: (t: number) => void;
 };
@@ -31,17 +41,37 @@ const label = (t: number, step: number) => {
   const s = t % 60;
   return `${h ? `${h}:${String(m).padStart(2, "0")}` : m}:${step < 1 ? s.toFixed(1).padStart(4, "0") : String(Math.round(s)).padStart(2, "0")}`;
 };
-const HEAD = 76; // width of the row names
+const HEAD = 116; // width of the row names
+export type TApi = { timeAt: (x: number) => number };
+
+/** One picture on a block. */
+const Pic = memo(function Pic({ path, time, left, width }: { path: string; time: number; left: number; width: number }) {
+  const src = useThumb(path, time);
+  return <img className="tml-pic" src={src} hidden={!src} alt="" draggable={false} style={{ left, width }} />;
+});
+/** Pictures along a block, only where it can be seen. Times are rounded, so zooming finds the same ones again. */
+const Pics = memo(function Pics({ i, pps, t0, t1, h }: { i: TItem; pps: number; t0: number; t1: number; h: number }) {
+  const w = Math.round((h * 16) / 9);
+  const each = w / pps;
+  const q = 2 ** Math.ceil(Math.log2(Math.max(0.25, each / 2)));
+  const n = Math.ceil((i.end - i.start) / each);
+  const out = [];
+  for (let k = Math.max(0, Math.floor((t0 - i.start) / each)); k < n && i.start + k * each < t1; k++) {
+    const at = i.pics!.from + k * each;
+    out.push(<Pic key={k} path={i.pics!.path} time={i.pics!.still ? 0 : k ? Math.round(at / q) * q : Math.round(at * 4) / 4} left={k * w} width={w} />);
+  }
+  return <>{out}</>;
+});
 
 type Act = { down: (e: React.PointerEvent, row: string, it: TItem) => void; move: (e: React.PointerEvent) => void; up: () => void; open: (row: string, id: number) => void };
 /** The blocks of one row. Drawn again only when they change, not while the video plays. */
-const Blocks = memo(function Blocks({ row, items, pps, t0, t1, chosen, act }: { row: string; items: TItem[]; pps: number; t0: number; t1: number; chosen: number | null; act: { current: Act } }) {
+const Blocks = memo(function Blocks({ row, items, pps, t0, t1, chosen, act, h, hot }: { row: string; items: TItem[]; pps: number; t0: number; t1: number; chosen: number | null; act: { current: Act }; h: number; hot: number | null }) {
   return (
     <>
       {items.map((i) => i.end > t0 && i.start < t1 && (
         <div
           key={i.id}
-          className={`tml-item ${chosen === i.id ? "on" : ""} ${i.fixed ? "fixed" : ""}`}
+          className={`tml-item ${chosen === i.id ? "on" : ""} ${i.fixed ? "fixed" : ""} ${i.pics ? "pics" : ""} ${hot === i.id ? "hot" : ""}`}
           data-id={i.id}
           title={i.title ?? i.text}
           style={{ left: HEAD + i.start * pps, width: Math.max(2, (i.end - i.start) * pps - 1), background: i.color }}
@@ -51,7 +81,10 @@ const Blocks = memo(function Blocks({ row, items, pps, t0, t1, chosen, act }: { 
           onPointerCancel={() => act.current.up()}
           onDoubleClick={() => act.current.open(row, i.id)}
         >
+          {i.pics && (i.end - i.start) * pps > 14 && <Pics i={i} pps={pps} t0={t0} t1={t1} h={h - 14} />}
+          {i.into && <b className="tml-into" title={i.into.name} style={{ width: Math.max(5, i.into.len * pps) }} />}
           {i.flag && <i aria-hidden>!</i>}
+          {i.fx && <em aria-label="Has effects">fx</em>}
           <span>{i.text}</span>
         </div>
       ))}
@@ -63,7 +96,7 @@ const Blocks = memo(function Blocks({ row, items, pps, t0, t1, chosen, act }: { 
  * An editing timeline: rows of blocks that can be dragged and trimmed, a ruler to scrub, and a
  * playhead. It knows nothing about captions or cameras; the tab that uses it decides what a drag means.
  */
-export function Timeline({ length, now, playing, rows, marks = [], sel, onSelect, onSeek, onGrab, onOpen, tools }: {
+export function Timeline({ length, now, playing, rows, marks = [], sel, onSelect, onSeek, onGrab, onOpen, tools, razor, onRazor, snapping = true, notes = [], onNote, api, hot = null }: {
   length: number;
   /** Where the playhead is; read on every screen refresh. */
   now: () => number;
@@ -77,6 +110,16 @@ export function Timeline({ length, now, playing, rows, marks = [], sel, onSelect
   onGrab: (row: string, id: number, how: "move" | "start" | "end", d: number, done: boolean) => void;
   onOpen?: (row: string, id: number) => void;
   tools?: ReactNode;
+  /** The cutting tool is chosen: a click on a block cuts it there. */
+  razor?: boolean;
+  onRazor?: (row: string, id: number, t: number) => void;
+  snapping?: boolean;
+  /** Markers on the ruler. */
+  notes?: number[];
+  onNote?: (i: number) => void;
+  api?: { current: TApi | null };
+  /** The block something is held over. */
+  hot?: { row: string; id: number } | null;
 }) {
   const box = useRef<HTMLDivElement>(null);
   const head = useRef<HTMLDivElement>(null);
@@ -185,10 +228,10 @@ export function Timeline({ length, now, playing, rows, marks = [], sel, onSelect
   const near = (e: React.PointerEvent, d: number) => {
     // catch on the playhead and on the edges of blocks in the other rows; Alt = free
     const g = drag.current!;
-    if (e.altKey) return [d, null] as const;
+    if (e.altKey || !snapping) return [d, null] as const;
     const mine = g.how === "end" ? [g.end + d] : g.how === "start" ? [g.start + d] : [g.start + d, g.end + d];
     let best: [number, number] | null = null;
-    for (const t of [now(), 0, ...edges.filter((x) => x.row !== g.row && x.t > t0 && x.t < t1).map((x) => x.t)])
+    for (const t of [now(), 0, ...notes, ...edges.filter((x) => x.row !== g.row && x.t > t0 && x.t < t1).map((x) => x.t)])
       for (const m of mine) if (Math.abs(t - m) * pps < 7 && (!best || Math.abs(t - m) < Math.abs(best[0]))) best = [t - m, t];
     return best ? ([d + best[0], best[1]] as const) : ([d, null] as const);
   };
@@ -196,6 +239,7 @@ export function Timeline({ length, now, playing, rows, marks = [], sel, onSelect
     if (e.button) return;
     e.stopPropagation();
     const r = e.currentTarget.getBoundingClientRect();
+    if (razor && onRazor) return onRazor(row, it.id, it.start + (e.clientX - r.left) / pps);
     const grip = Math.min(9, r.width / 4);
     const how = it.fixed ? "move" : e.clientX - r.left < grip ? "start" : r.right - e.clientX < grip ? "end" : "move";
     drag.current = { row, id: it.id, how, x: e.clientX, start: it.start, end: it.end, on: false, d: 0 };
@@ -222,8 +266,10 @@ export function Timeline({ length, now, playing, rows, marks = [], sel, onSelect
   const act = useRef<Act>(null!);
   act.current = { down, move, up, open: (row, id) => onOpen?.(row, id) };
 
+  const along = (x: number) => x - box.current!.getBoundingClientRect().left - HEAD + box.current!.scrollLeft;
+  if (api) api.current = { timeAt: (x) => Math.max(0, along(x) / pps) };
   const scrub = (e: React.PointerEvent) => {
-    const x = e.clientX - box.current!.getBoundingClientRect().left - HEAD + box.current!.scrollLeft;
+    const x = along(e.clientX);
     held.current = performance.now() + 400;
     onSeek(Math.min(len - 0.01, Math.max(0, x / pps)));
   };
@@ -232,7 +278,7 @@ export function Timeline({ length, now, playing, rows, marks = [], sel, onSelect
   for (let t = Math.max(0, Math.floor(t0 / step) * step); t <= Math.min(len, t1); t += step) ticks.push(t);
 
   return (
-    <div className="tml">
+    <div className={`tml ${razor ? "razor" : ""}`}>
       <div className="tml-tools">
         {tools}
         <span className="tml-zoom">
@@ -257,15 +303,21 @@ export function Timeline({ length, now, playing, rows, marks = [], sel, onSelect
           >
             <span className="tml-corner" />
             {ticks.map((t) => <span key={t} className="tml-tick" style={{ left: HEAD + t * pps }}>{label(t, step)}</span>)}
+            {notes.map((t, i) => t > t0 && t < t1 && <button key={i} className="tml-note" style={{ left: HEAD + t * pps }} title="Marker. Double-click to remove it." aria-label={`Marker at ${label(t, 0.1)}`} onPointerDown={(e) => { e.stopPropagation(); onSeek(t); }} onDoubleClick={() => onNote?.(i)} />)}
           </div>
           {rows.map((r) => (
-            <div key={r.id} className={`tml-row tml-${r.id}`} style={{ height: r.height }} data-row={r.id}
+            <div key={r.id} className={`tml-row tml-${r.id} ${r.shown && !r.shown.on ? "mute" : ""}`} style={{ height: r.height }} data-row={r.id}
               onPointerDown={(e) => { if (!e.button && (e.target as HTMLElement).closest(".tml-item, .tml-mark, .tml-name") === null) { onSelect(null); scrub(e); } }}
-              onDoubleClick={(e) => { if ((e.target as HTMLElement).closest(".tml-item, .tml-name") === null) r.onAdd?.((e.clientX - box.current!.getBoundingClientRect().left - HEAD + box.current!.scrollLeft) / pps); }}>
-              <span className="tml-name">{r.label}</span>
+              onDoubleClick={(e) => { if ((e.target as HTMLElement).closest(".tml-item, .tml-name") === null) r.onAdd?.(along(e.clientX) / pps); }}>
+              <span className="tml-name" title={r.label}>
+                {r.tag && <b>{r.tag}</b>}<span>{r.label}</span>
+                {r.shown && <button className="tml-eye" aria-label={`${r.shown.kind === "eye" ? "Show" : "Play"} ${r.label}`} aria-pressed={r.shown.on} title={r.shown.on ? (r.shown.kind === "eye" ? "Hide this track" : "Silence this track") : "Turn this track on"} onClick={() => r.shown!.set(!r.shown!.on)}>
+                  <svg viewBox="0 0 16 16" aria-hidden>{r.shown.kind === "eye" ? <path d="M8 4C4.6 4 2.4 6.6 1.7 8c.7 1.4 2.9 4 6.3 4s5.6-2.6 6.3-4C13.6 6.6 11.4 4 8 4zm0 6.4A2.4 2.4 0 1 1 8 5.6a2.4 2.4 0 0 1 0 4.8z" /> : <path d="M2.5 6v4h2.3L8 12.8V3.2L4.8 6zM10 5l1 1a3 3 0 0 1 0 4l-1 1 1 1a4.6 4.6 0 0 0 0-8z" />}{!r.shown.on && <path d="M3 2l11 11-1 1L2 3z" />}</svg>
+                </button>}
+              </span>
               {r.levels && <canvas ref={(c) => { wave.current[r.id] = c; }} style={{ left: HEAD, width: room, height: r.height - 6 }} aria-hidden />}
               {!r.items?.length && !r.levels && r.hint && <span className="tml-hint" style={{ left: HEAD }}>{r.hint}</span>}
-              {r.items && <Blocks row={r.id} items={r.items} pps={pps} t0={t0} t1={t1} chosen={sel?.row === r.id ? sel.id : null} act={act} />}
+              {r.items && <Blocks row={r.id} items={r.items} pps={pps} t0={t0} t1={t1} chosen={sel?.row === r.id ? sel.id : null} act={act} h={r.height - 6} hot={hot?.row === r.id ? hot.id : null} />}
               {r === rows.find((x) => x.id === "picture") && marks.map((m, i) => m.t > t0 && m.t < t1 && (
                 <button key={i} className={`tml-mark ${m.on ? "on" : ""}`} title={m.title} aria-label={m.title} style={{ left: HEAD + m.t * pps }} onPointerDown={(e) => e.stopPropagation()} onClick={m.onClick} />
               ))}

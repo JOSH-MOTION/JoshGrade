@@ -875,7 +875,7 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
         </>
       )}
 
-      {dragOver && <div className="drop-veil">{tab === "sync" ? "Drop clips and audio" : tab === "cut" ? "Drop a video, or a synced timeline (XML)" : tab === "trailer" ? "Drop the sermon video" : tab === "edit" ? "Drop videos to edit" : "Drop videos to caption"}</div>}
+      {dragOver && <div className="drop-veil">{tab === "sync" ? "Drop clips and audio" : tab === "cut" ? (cutScene ? "Drop clips, pictures or music to add them to the project" : "Drop a video, or a synced timeline (XML)") : tab === "trailer" ? "Drop the sermon video" : tab === "edit" ? "Drop videos to edit" : "Drop videos to caption"}</div>}
       {toast && (
         <div className="toast" role="status">
           <span>{toast.text}</span>
