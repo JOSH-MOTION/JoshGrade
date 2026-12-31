@@ -10,6 +10,7 @@ import { TApi, TRow, TSel, Timeline } from "./Timeline";
 import { Bar, EffectControls, EffectsPanel, Media, MediaInfo, ProjectPanel, SourceView, Tool, code } from "./Panels";
 import { Carried, Dropped } from "./drag";
 import { Fx, Into, crossing, effect, look, loudness, newFx, toOps, transitionName } from "./fx";
+import { FilmedIn, useFilmed } from "./Filmed";
 import { ExportWindow, Order } from "./ExportWindow";
 import { db, toDeliver } from "./deliver";
 import { keys } from "./keys";
@@ -875,6 +876,7 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
   };
 
   // ---------- colour on the paused picture
+  const filmed = useFilmed();
   const grade = o.grade ? { auto: true, look: o.look, strength: o.strength, adjust: { vibrance: o.vibrance }, process: 2 } : null;
   const shown = scene && cur >= 0 ? shotOf(scene, cuts[cur].camera, T) : undefined;
   const fileTime = shown ? at(shown, T) : 0;
@@ -890,7 +892,7 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
       clearTimeout(t);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [JSON.stringify(grade), playing, shown?.path, Math.round(fileTime * 10), visible, draft]);
+  }, [JSON.stringify(grade), filmed, playing, shown?.path, Math.round(fileTime * 10), visible, draft]);
 
   // ---------- the project, and putting things on the timeline
   const fps = useMemo(() => {
@@ -1459,6 +1461,14 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
   const extras = scene.sections.map((_, i) => i).filter((i) => scene.extra[i] && !added(i));
   const pickedLen = picked.reduce((a, i) => a + scene.sections[i][1] - scene.sections[i][0], 0);
   const chosen = sel !== null ? cuts[sel] : undefined;
+  // a camera films everything the same way; what was put in by hand stands for itself
+  const filmedOf = (() => {
+    if (chosenOver) return isPhoto(chosenOver.path) ? null : { paths: [chosenOver.path], what: "the clip on V2" };
+    const c = chosen ?? cuts[cur];
+    const s = c && shotOf(scene, c.camera, c.start + 0.02);
+    if (!s || isPhoto(s.path)) return null;
+    return s.added ? { paths: [s.path], what: "this clip" } : { paths: [...new Set([s.path, ...scene.sources.filter((x) => x.camera === s.camera && !x.added && !isPhoto(x.path)).map((x) => x.path)])], what: scene.cameras.length > 1 ? scene.cameras[c.camera] : "this video" };
+  })();
   const camsAt = (t: number) => scene.cameras.map((_, c) => !!shotOf(scene, c, t));
   const row = (i: number) => {
     const [a, b] = scene.sections[i];
@@ -1623,6 +1633,7 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
             {side === "colour" && (
               <div className="group">
                 <h2>Colour</h2>
+                {filmedOf && <FilmedIn {...filmedOf} />}
                 {!o.grade && (
                   <>
                     <button className="wide" onClick={() => set("grade", true)}>Auto colour</button>

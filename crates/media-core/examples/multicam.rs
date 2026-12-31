@@ -45,6 +45,9 @@ fn main() {
         "json" => {
             let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&a[3]).unwrap()).unwrap();
             let s: Scene = serde_json::from_value(v["scene"].clone()).unwrap_or_default();
+            if let Ok(l) = serde_json::from_value::<std::collections::HashMap<std::path::PathBuf, String>>(v["log"].clone()) {
+                media_core::tone::say_log(l);
+            }
             match a[2].as_str() {
                 "plan" => {
                     let w: BTreeMap<usize, Watch> = s.sources.iter().enumerate().filter(|x| x.1.camera.is_some()).map(|(i, x)| (i, watch(&t, Path::new(&x.path), &x.info, 0.0, x.info.duration, &faces, &never, &mut |_| {}).unwrap())).collect();
@@ -71,6 +74,8 @@ fn main() {
                 }
             }
         }
+        // told FILE...: what the camera wrote about log
+        "told" => for p in &a[2..] { println!("{:?}", media_core::log::told(Path::new(p)).map(|t| t.log.unwrap_or("normal"))); },
         "watch" => {
             let i = ffmpeg::probe(&t, Path::new(&a[2])).unwrap();
             let v = watch(&t, Path::new(&a[2]), &i, 0.0, i.duration, &faces, &never, &mut |_| {}).unwrap();

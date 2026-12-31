@@ -8,7 +8,9 @@
 
 use crate::tone::{TAG, TO_RGB, TO_YUV};
 use crate::captions::{Cue, Word};
-use crate::edit::{filter_path, run_with_progress, video_codec, voice_chain, LOUDNESS};
+use crate::deliver::{even, Deliver};
+use crate::edit::{filter_path, voice_chain};
+use crate::parts::Encoder;
 use crate::ffmpeg::{self, Tools};
 use crate::lower::{self, Lower};
 use crate::{kinetic, Error};
@@ -304,10 +306,6 @@ pub fn size(spec: &Spec) -> (u32, u32) {
 }
 
 pub fn render(tools: &Tools, spec: &Spec, fonts: Option<&Path>, out: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<PathBuf, Error> {
-    crate::edit::hardware_or_not(|| render_once(tools, spec, fonts, out, cancel, progress))
-}
-
-fn render_once(tools: &Tools, spec: &Spec, fonts: Option<&Path>, out: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<PathBuf, Error> {
     if spec.lines.is_empty() {
         return Err(Error::Other("Add at least one line to the trailer.".into()));
     }
@@ -444,11 +442,14 @@ fn render_once(tools: &Tools, spec: &Spec, fonts: Option<&Path>, out: &Path, can
         let lv = spec.music_level.clamp(0.0, 1.0).max(0.02);
         let _ = write!(
             g,
-            "[fa]aresample=48000,loudnorm=I=-16:TP=-2:LRA=9,aresample=48000,asplit[vo1][vo2];[{inputs}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=duration={total:.4},loudnorm=I=-20:TP=-3,aresample=48000,volume={lv:.3},afade=t=in:d=0.8,afade=t=out:st={:.4}:d=1.8[mu];[mu][vo2]sidechaincompress=threshold=0.03:ratio=6:attack=40:release=600[md];[vo1][md]amix=inputs=2:duration=first:normalize=0,{LOUDNESS}[aout]",
-            (total - 1.8).max(0.0)
+            "[fa]aresample=48000,{},aresample=48000,asplit[vo1][vo2];[{inputs}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,atrim=duration={total:.4},{},aresample=48000,volume={lv:.3},afade=t=in:d=0.8,afade=t=out:st={:.4}:d=1.8[mu];[mu][vo2]sidechaincompress=threshold=0.03:ratio=6:attack=40:release=600[md];[vo1][md]amix=inputs=2:duration=first:normalize=0,{}[aout]",
+            even("I=-16:TP=-2:LRA=9", total),
+            even("I=-20:TP=-3", total),
+            (total - 1.8).max(0.0),
+            Deliver::default().loudness(total)
         );
     } else {
-        let _ = write!(g, "[fa]{LOUDNESS}[aout]");
+        let _ = write!(g, "[fa]{}[aout]", Deliver::default().loudness(total));
     }
     std::fs::write(work.join("graph.txt"), &g)?;
     if let Some(d) = out.parent() {
@@ -458,18 +459,19 @@ fn render_once(tools: &Tools, spec: &Spec, fonts: Option<&Path>, out: &Path, can
     cmd.current_dir(&work);
     cmd.arg(if crate::edit::script_flag_new(tools) { "-/filter_complex" } else { "-filter_complex_script" }).arg("graph.txt");
     cmd.args(["-map", "[vout]", "-map", "[aout]", "-t", &format!("{total:.4}")]);
-    if spec.draft {
-        cmd.args(["-c:v", "libx264", "-preset", "ultrafast", "-crf", "26"]);
+    let mut enc = if spec.draft {
+        Encoder::with(tools, ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-pix_fmt", "yuv420p"].map(String::from).to_vec())
     } else {
-        cmd.args(video_codec(tools, w, h, fps));
-    }
-    cmd.args(["-pix_fmt", "yuv420p"]).args(crate::tone::LABEL).args(["-c:a", "aac", "-b:a", if spec.draft { "128k" } else { "256k" }, "-ar", "48000", "-movflags", "+faststart"]).arg(&out_abs);
-    let r = run_with_progress(cmd, total, cancel, progress);
+        Encoder::new(tools, &Deliver::default(), (w, h), fps)
+    };
+    let tail: Vec<String> = crate::tone::LABEL.into_iter().chain(["-c:a", "aac", "-b:a", if spec.draft { "128k" } else { "256k" }, "-ar", "48000", "-movflags", "+faststart"]).map(String::from).chain([out_abs.to_string_lossy().into_owned()]).collect();
+    let r = enc.run(&cmd, &tail, total, cancel, progress);
     let _ = std::fs::remove_dir_all(&work);
     if r.is_err() {
         let _ = std::fs::remove_file(&out_abs);
     }
-    r.map(|_| out_abs)
+    let sources: Vec<&str> = spec.lines.iter().map(|l| l.path.as_str()).collect();
+    r.map(|_| out_abs.clone()).map_err(|e| crate::parts::explain(e, &out_abs, &sources, false))
 }
 
 #[cfg(test)]

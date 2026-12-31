@@ -42,11 +42,12 @@ pub fn needs_proxy(info: &MediaInfo) -> Option<String> {
     None
 }
 
-/// Why this file on disk needs one: as above, and HDR always, so that what is seen while editing
+/// Why this file on disk needs one: as above, and HDR and log always, so that what is seen while editing
 /// has the colours of the export and not the screen's own idea of them.
 pub fn why(tools: &Tools, src: &Path, info: &MediaInfo) -> Option<String> {
-    if info.has_video && crate::tone::of(tools, src).is_hdr() {
-        return Some("HDR video, shown in the colours it will export in".into());
+    let c = crate::tone::of(tools, src);
+    if info.has_video && c.is_special() {
+        return Some(format!("{} video, shown in the colours it will export in", if c.log().is_some() { "log" } else { "HDR" }));
     }
     needs_proxy(info)
 }
@@ -58,8 +59,9 @@ pub const STRUGGLES: &str = "this computer can't keep up with the original";
 pub fn proxy_path(tools: &Tools, cache: &Path, src: &Path) -> PathBuf {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     src.to_string_lossy().hash(&mut h);
-    if crate::tone::of(tools, src).is_hdr() {
-        "sdr".hash(&mut h); // copies made before 0.6 kept the HDR signal
+    let turned = crate::tone::of(tools, src).turned();
+    if !turned.is_empty() {
+        turned.hash(&mut h); // copies made before 0.6 kept the HDR signal
     }
     if let Ok(m) = std::fs::metadata(src) {
         m.len().hash(&mut h);

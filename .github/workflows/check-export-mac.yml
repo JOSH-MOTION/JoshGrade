@@ -1,0 +1,43 @@
+name: Check export quality on a Mac
+
+# How the Mac's own video encoder does on skin, hair, a dark gradient and fast movement, next to
+# the processor. Uses public pictures only.
+on:
+  push:
+    branches: [main]
+    paths: ["crates/media-core/src/edit.rs", "tools/synctest/quality_test.py", ".github/workflows/check-export-mac.yml"]
+  workflow_dispatch:
+
+jobs:
+  quality:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-15]
+    runs-on: ${{ matrix.os }}
+    env:
+      CFLAGS_x86_64_apple_darwin: "-UACCELERATE_NEW_LAPACK -UACCELERATE_LAPACK_ILP64"
+      CFLAGS_aarch64_apple_darwin: "-UACCELERATE_NEW_LAPACK -UACCELERATE_LAPACK_ILP64"
+      CXXFLAGS_x86_64_apple_darwin: "-UACCELERATE_NEW_LAPACK -UACCELERATE_LAPACK_ILP64"
+      CXXFLAGS_aarch64_apple_darwin: "-UACCELERATE_NEW_LAPACK -UACCELERATE_LAPACK_ILP64"
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      GGML_NATIVE: "OFF"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: swatinem/rust-cache@v2
+      - name: Get ffmpeg
+        run: |
+          mkdir -p "$HOME/ff" && cd "$HOME/ff"
+          a=$([ "$(uname -m)" = arm64 ] && echo arm64 || echo x64)
+          for t in ffmpeg ffprobe; do curl -fsSL --retry 5 -o $t https://github.com/eugeneware/ffmpeg-static/releases/download/b6.1.1/$t-darwin-$a; done
+          chmod +x ffmpeg ffprobe; echo "$HOME/ff" >> "$GITHUB_PATH"
+      - run: cargo build --release -p media-core --examples
+      - name: Measure
+        run: |
+          python3 -m venv v && . v/bin/activate && pip install -q numpy pillow scikit-image pooch
+          CUT_BIN=$PWD/target/release/examples/multicam MIN_SSIM_HIGH=0.95 python3 tools/synctest/quality_test.py
+      - name: Every kind of export
+        run: cargo test --release -p media-core --test deliver

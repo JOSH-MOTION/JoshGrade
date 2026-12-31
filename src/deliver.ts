@@ -49,7 +49,7 @@ export function mbpsOf(c: Choice, w: number, h: number, fps: number) {
   if (c.format === "prores" || c.format === "prores_hq") return (px / (1920 * 1080 * 30)) * (c.format === "prores" ? 147 : 220);
   if (c.mbps > 0) return c.mbps;
   const [bits, least] = { high: [0.2, 4], medium: [0.1, 2], small: [0.045, 0.9] }[c.quality];
-  return Math.min(80, Math.max(least, (px * bits) / 1e6)) * (c.format === "hevc" ? 0.6 : 1);
+  return Math.min(80, Math.max(least, (px * bits) / 1e6)) * (c.format === "hevc" ? 0.6 : 1) * (!c.chip && c.quality === "high" ? 2 : 1);
 }
 const soundMbps = (c: Choice) => {
   if (c.what === "picture") return 0;

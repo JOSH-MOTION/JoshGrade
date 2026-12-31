@@ -39,7 +39,7 @@ jobs:
           ffmpeg -version | head -1
           mkdir -p src-tauri/binaries
           for t in ffmpeg ffprobe; do cp "$(which $t)" src-tauri/binaries/$t-x86_64-unknown-linux-gnu; done
-          pip install playwright numpy pillow
+          pip install playwright numpy pillow colour-science
           playwright install --with-deps webkit chromium
           npm ci
 
@@ -55,7 +55,9 @@ jobs:
       - name: Colours in every kind of export
         run: |
           cargo build --release -p media-core --examples --bins
-          CUT_BIN=$PWD/target/release/examples/multicam python3 tools/synctest/colour_test.py
+          export CUT_BIN=$PWD/target/release/examples/multicam
+          python3 tools/synctest/colour_test.py
+          python3 tools/synctest/log_test.py
 
       - name: Screens (photo editing, the Timeline, saving and coming back)
         env:
@@ -66,7 +68,7 @@ jobs:
           export CLIP=/tmp/media/clip.mp4 BROLL=/tmp/media/broll.mp4 WORDS=/tmp/media/words.json OUT=/tmp/out FONTS=$PWD/public/fonts
           export CUT_BIN=$PWD/target/release/examples/multicam TRAILER_BIN=$PWD/target/release/examples/trailer
           mkdir -p $OUT && cd tools/synctest
-          bad=0; for t in ui_draft_test ui_fix_test ui_editor_test ui_work_test ui_project_test ui_switch_test ui_missing_test ui_export_test; do echo "== $t"; python3 $t.py || bad=1; done; exit $bad
+          bad=0; for t in ui_draft_test ui_fix_test ui_editor_test ui_work_test ui_project_test ui_switch_test ui_missing_test ui_export_test ui_log_test; do echo "== $t"; python3 $t.py || bad=1; done; exit $bad
 
       - name: Keep the pictures if something failed
         if: failure()

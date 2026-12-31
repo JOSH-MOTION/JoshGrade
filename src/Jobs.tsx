@@ -5,7 +5,7 @@ import { revealItemInDir } from "@tauri-apps/plugin-opener";
 
 export type Job = {
   id: number; kind: string; title: string; progress: number;
-  state: "running" | "done" | "failed" | "cancelled"; message?: string | null; outputs: string[]; started: number;
+  state: "running" | "done" | "failed" | "cancelled"; message?: string | null; outputs: string[]; started: number; again?: boolean;
 };
 
 const baseName = (p: string) => p.split(/[\\/]/).pop() ?? p;
@@ -85,6 +85,8 @@ export function JobsTray() {
                       <button className="link" onClick={() => invoke("job_cancel", { id: j.id })}>Stop</button>
                     ) : j.state === "done" && j.outputs[0] ? (
                       <button className="link" onClick={() => revealItemInDir(j.outputs[0])}>{reveal}</button>
+                    ) : j.state === "failed" && j.again ? (
+                      <button className="link" onClick={() => invoke("job_again", { id: j.id }).then(() => setJobs((m) => Object.fromEntries(Object.entries(m).filter(([k]) => +k !== j.id)))).catch(() => {})}>Try again</button>
                     ) : null}
                   </div>
                   {j.state === "running" && (

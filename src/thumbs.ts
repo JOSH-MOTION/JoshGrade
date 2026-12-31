@@ -27,6 +27,15 @@ const next = () => {
       next();
     });
 };
+/** The colours of this file changed. */
+export function forgetThumbs(path: string) {
+  for (const k of [...have.keys(), ...bad]) if (k.startsWith(`${path}|`)) have.delete(k), bad.delete(k);
+  for (const [k, l] of waiting) if (k.startsWith(`${path}|`)) {
+    if (!queue.some((q) => q.key === k)) queue.push({ key: k, path, time: +k.slice(k.lastIndexOf("|") + 1) });
+    l.forEach((f) => f());
+  }
+  next();
+}
 export const thumbsRest = (rest: boolean) => {
   still = !rest;
   next();

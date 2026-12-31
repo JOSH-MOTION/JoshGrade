@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use tauri::{Emitter, State};
 
 mod autocut;
+mod awake;
 mod jobs;
 mod media;
 mod project;
@@ -601,6 +602,7 @@ async fn save_batch(app: tauri::AppHandle, state: St<'_>, req: BatchRequest) -> 
     *state.cancel.lock().unwrap() = false;
     let st = Arc::clone(&state);
     blocking(move || {
+        let _awake = awake::Awake::hold();
         let total = req.items.len();
         let dir = PathBuf::from(&req.out_dir);
         let mut done = 0;
@@ -889,6 +891,11 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
+            if let Ok(d) = app.path().app_data_dir() {
+                let _ = std::fs::create_dir_all(&d);
+                // parts of exports that were cut off and never taken up again
+                std::thread::spawn(move || media_core::parts::kept_in(d.join("kept-exports.txt")));
+            }
             use tauri::Manager;
             if let Ok(d) = app.path().app_data_dir() {
                 retouch::set_model_dir(d.join("face-models"));
@@ -918,6 +925,10 @@ fn main() {
             media::media_sizes,
             media::media_find,
             media::media_find_stop,
+            media::video_log_list,
+            media::video_log_said,
+            media::video_logs,
+            media::disk_free,
             photos_rest,
             project::project_asked,
             project::project_home,
@@ -944,6 +955,7 @@ fn main() {
             spot_source,
             jobs::jobs_list,
             jobs::job_cancel,
+            jobs::job_again,
             jobs::jobs_clear,
             jobs::job_sync_render,
             jobs::job_caption_video,

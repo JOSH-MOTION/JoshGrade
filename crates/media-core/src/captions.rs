@@ -2,6 +2,7 @@
 //! SRT / VTT / TXT output, and putting captions into the video (soft track or burned in).
 
 use crate::ffmpeg::{self, Tools};
+use crate::multicam;
 use crate::Error;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -619,27 +620,20 @@ pub struct TemplateStyle {
 pub fn burn_template(tools: &Tools, video: &Path, cues: &[Cue], style: &TemplateStyle, fonts: Option<&Path>, out_dir: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<PathBuf, Error> {
     let tpl = crate::templates::template(&style.template).ok_or_else(|| Error::Other(format!("unknown caption template {}", style.template)))?;
     let info = ffmpeg::probe(tools, video)?;
-    // Rotated phone videos report their stored size; the picture we burn onto is the displayed size.
-    let (w, h) = (info.width.max(16), info.height.max(16));
-    let ass = crate::templates::to_ass(cues, tpl, &crate::templates::RenderOpts { width: w, height: h, scale: style.scale, position: style.position.clone() });
-    let work = burn_dir()?;
-    std::fs::write(work.join("captions.ass"), crate::tone::drawn(&ass))?;
-    let mut filter = String::from("ass=captions.ass");
-    let fd = fonts.map(|p| p.to_string_lossy().into_owned()).or_else(|| fonts_dir().map(String::from));
-    if let Some(fd) = fd {
-        let _ = write!(filter, ":fontsdir='{}'", crate::edit::filter_path(&fd));
-    }
-    let stem = video.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
     std::fs::create_dir_all(out_dir)?;
+    let stem = video.file_stem().and_then(|s| s.to_str()).unwrap_or("video");
     let out = unique(out_dir, stem, &format!("_{}", tpl.id), "mp4");
-    let out_abs = if out.is_absolute() { out.clone() } else { std::env::current_dir()?.join(&out) };
-    let video_abs = if video.is_absolute() { video.to_path_buf() } else { std::env::current_dir()?.join(video) };
-    let r = burn(tools, &work, &video_abs, &info, &filter, &out_abs, cancel, progress);
-    let _ = std::fs::remove_dir_all(&work);
-    if r.is_err() {
-        let _ = std::fs::remove_file(&out_abs);
-    }
-    r.map(|_| out_abs)
+    // a timeline with this one video on it, as big and as fast as it is, its sound as it was: made
+    // in short parts like any other export
+    let speed = if info.fps() > 1.0 { (info.fps_num, info.fps_den) } else { (25, 1) };
+    let spec = multicam::RenderSpec {
+        cuts: vec![multicam::Cut { end: info.duration, ..Default::default() }],
+        captions: Some(multicam::Captions { cues: cues.to_vec(), template: style.template.clone(), scale: style.scale, position: style.position.clone() }),
+        frame: Some(((info.width.max(16) + 1) / 2 * 2, (info.height.max(16) + 1) / 2 * 2)),
+        deliver: Some(crate::deliver::Deliver { audio: info.has_audio, fps: speed, level: None, ..Default::default() }),
+        ..Default::default()
+    };
+    multicam::render(tools, &multicam::Scene::from_videos(vec![info]), &spec, fonts, &out, cancel, progress)
 }
 
 /// A folder of its own for each video: several can be made at the same time.
@@ -654,14 +648,11 @@ fn burn_dir() -> std::io::Result<PathBuf> {
 fn burn(tools: &Tools, work: &Path, video: &Path, info: &ffmpeg::MediaInfo, filter: &str, out: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<(), Error> {
     let (w, h) = ((info.width.max(16) + 1) / 2 * 2, (info.height.max(16) + 1) / 2 * 2);
     let form = crate::tone::of(tools, video).bring(&format!("{w}:{h}"), "")?;
-    crate::edit::hardware_or_not(|| {
-        let mut cmd = tools.ffmpeg_cmd();
-        cmd.current_dir(work).arg("-y").arg("-i").arg(video);
-        cmd.args(["-vf", &format!("{form},{filter},format=yuv420p,{}", crate::tone::TAG), "-map", "0:v:0", "-map", "0:a?"]);
-        cmd.args(crate::edit::video_codec(tools, w, h, info.fps())).args(["-pix_fmt", "yuv420p"]).args(crate::tone::LABEL);
-        cmd.args(["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"]).arg(out);
-        crate::edit::run_with_progress(cmd, info.duration, cancel, progress)
-    })
+    let mut cmd = tools.ffmpeg_cmd();
+    cmd.current_dir(work).arg("-y").arg("-i").arg(video);
+    cmd.args(["-vf", &format!("{form},{filter},format=yuv420p,{}", crate::tone::TAG), "-map", "0:v:0", "-map", "0:a?"]);
+    let tail: Vec<String> = crate::tone::LABEL.into_iter().chain(["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"]).map(String::from).chain([out.to_string_lossy().into_owned()]).collect();
+    crate::parts::Encoder::new(tools, &Default::default(), (w, h), info.fps()).run(&cmd, &tail, info.duration, cancel, progress)
 }
 
 fn iso639_2(code: &str) -> &'static str {

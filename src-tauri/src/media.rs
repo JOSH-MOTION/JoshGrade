@@ -34,6 +34,34 @@ pub async fn media_find(app: AppHandle, lost: Vec<Lost>, folders: Vec<String>, p
     .await
 }
 
+/// Every log there is a table for.
+#[derive(serde::Serialize)]
+pub struct Kind {
+    id: &'static str,
+    name: &'static str,
+    maker: &'static str,
+}
+#[tauri::command]
+pub fn video_log_list() -> Vec<Kind> {
+    media_core::log::ALL.iter().map(|l| Kind { id: l.id, name: l.name, maker: l.maker }).collect()
+}
+/// What the cameras wrote about log: a log's id, null for a normal picture, nothing if they don't say.
+#[tauri::command]
+pub async fn video_log_said(paths: Vec<String>) -> Result<HashMap<String, Option<&'static str>>, String> {
+    blocking(move || Ok(paths.into_iter().filter_map(|p| media_core::log::told(Path::new(&p)).map(|t| (p, t.log))).collect())).await
+}
+/// What was chosen in the app. Used from now on wherever a video is read.
+#[tauri::command]
+pub fn video_logs(files: HashMap<String, String>) {
+    media_core::tone::say_log(files.into_iter().map(|(p, l)| (PathBuf::from(p), l)).collect());
+}
+
+/// Bytes free where this folder is.
+#[tauri::command]
+pub async fn disk_free(path: String) -> Result<Option<u64>, String> {
+    blocking(move || Ok(media_core::parts::free(Path::new(&path)))).await
+}
+
 #[tauri::command]
 pub fn media_find_stop() {
     STOP.store(true, Ordering::Relaxed);

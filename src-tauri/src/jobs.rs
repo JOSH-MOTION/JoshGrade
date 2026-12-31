@@ -29,12 +29,19 @@ pub struct JobInfo {
     pub message: Option<String>,
     pub outputs: Vec<String>,
     pub started: u64,
+    /// It failed and can be tried again with everything as it was.
+    pub again: bool,
 }
+
+/// What a job does. Can be done again.
+type Work = Arc<dyn Fn(&Ctx) -> Result<Vec<String>, String> + Send + Sync>;
 
 #[derive(Default)]
 pub struct Jobs {
     next: AtomicU64,
     map: Mutex<BTreeMap<u64, (JobInfo, Arc<AtomicBool>)>>,
+    /// What the jobs that can be tried again did.
+    work: Mutex<BTreeMap<u64, Work>>,
 }
 
 pub type JSt<'a> = State<'a, Arc<Jobs>>;
@@ -74,10 +81,32 @@ impl Ctx {
     }
 }
 
+/// As `start`, for work that can be tried again if it fails.
+pub fn start_often(app: &AppHandle, kind: &str, title: String, work: Work) -> u64 {
+    let w = work.clone();
+    begin(app, kind, title, Some(work), move |ctx| w(ctx))
+}
+
+/// Try a failed job again. What it had finished is used (see media_core::parts).
+#[tauri::command]
+pub fn job_again(app: AppHandle, id: u64) -> Option<u64> {
+    let jobs = app.state::<Arc<Jobs>>();
+    let work = jobs.work.lock().unwrap().remove(&id)?;
+    let (old, _) = jobs.map.lock().unwrap().remove(&id)?;
+    Some(start_often(&app, &old.kind, old.title, work))
+}
+
 /// Start a job on its own thread; returns its id straight away.
 pub fn start(app: &AppHandle, kind: &str, title: String, work: impl FnOnce(&Ctx) -> Result<Vec<String>, String> + Send + 'static) -> u64 {
+    begin(app, kind, title, None, work)
+}
+
+fn begin(app: &AppHandle, kind: &str, title: String, again: Option<Work>, work: impl FnOnce(&Ctx) -> Result<Vec<String>, String> + Send + 'static) -> u64 {
     let jobs = app.state::<Arc<Jobs>>();
     let id = jobs.next.fetch_add(1, Ordering::Relaxed) + 1;
+    if let Some(w) = again {
+        jobs.work.lock().unwrap().insert(id, w);
+    }
     let cancel = Arc::new(AtomicBool::new(false));
     let info = JobInfo {
         id,
@@ -88,18 +117,27 @@ pub fn start(app: &AppHandle, kind: &str, title: String, work: impl FnOnce(&Ctx)
         message: None,
         outputs: vec![],
         started: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        again: false,
     };
     jobs.map.lock().unwrap().insert(id, (info.clone(), cancel.clone()));
     let _ = app.emit("job", info);
     icon(app);
     let app = app.clone();
     std::thread::spawn(move || {
+        let awake = crate::awake::Awake::hold();
         let ctx = Ctx { id, app: app.clone(), cancel: cancel.clone(), last: Mutex::new(Instant::now() - std::time::Duration::from_secs(1)) };
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&ctx))).unwrap_or_else(|_| Err("Something went wrong inside this job.".into()));
+        drop(awake);
         let jobs = app.state::<Arc<Jobs>>();
+        let failed = r.is_err() && !cancel.load(Ordering::Relaxed);
+        if !failed {
+            jobs.work.lock().unwrap().remove(&id);
+        }
+        let again = failed && jobs.work.lock().unwrap().contains_key(&id);
         let info = {
             let mut m = jobs.map.lock().unwrap();
             let Some((j, _)) = m.get_mut(&id) else { return };
+            j.again = again;
             match r {
                 Ok(outs) => {
                     j.state = "done".into();
@@ -163,6 +201,8 @@ pub fn job_cancel(jobs: JSt<'_>, id: u64) {
 /// Forget finished jobs (the files stay where they are).
 #[tauri::command]
 pub fn jobs_clear(jobs: JSt<'_>) {
+    let gone: Vec<u64> = jobs.map.lock().unwrap().iter().filter(|(_, (j, _))| j.state != "running").map(|(i, _)| *i).collect();
+    jobs.work.lock().unwrap().retain(|i, _| !gone.contains(i));
     jobs.map.lock().unwrap().retain(|_, (j, _)| j.state == "running");
 }
 
@@ -216,7 +256,7 @@ pub struct CaptionJob {
 pub fn job_caption_video(app: AppHandle, req: CaptionJob) -> u64 {
     let fonts = app.path().resource_dir().ok().map(|d| d.join("fonts")).filter(|d| d.exists());
     let title = format!("{} – {}", if req.mode == "burn" { "Burn captions" } else { "Add caption track" }, base(&req.path));
-    start(&app, "captions", title, move |ctx| {
+    start_often(&app, "captions", title, Arc::new(move |ctx: &Ctx| {
         let t = tools()?;
         let out = if req.mode == "burn" {
             if !t.can_burn_subtitles() {
@@ -227,7 +267,7 @@ pub fn job_caption_video(app: AppHandle, req: CaptionJob) -> u64 {
             captions::add_caption_track(&t, Path::new(&req.path), &req.cues, &req.language, Path::new(&req.out_dir), &ctx.cancel, &mut |p| ctx.progress(p, None))
         };
         out.map(|p| vec![p.to_string_lossy().into_owned()]).map_err(|e| e.to_string())
-    })
+    }))
 }
 
 // ------------------------------------------------------------------ video editing
@@ -299,10 +339,10 @@ pub fn write_cube(text: &str) -> Result<PathBuf, String> {
 #[tauri::command]
 pub fn job_edit_export(app: AppHandle, clips: Vec<EditClip>, grade: Option<Settings>, dest: String, voice: Option<bool>, deliver: Option<Deliver>) -> u64 {
     let title = format!("Export {}", base(&dest));
-    start(&app, "edit", title, move |ctx| {
+    start_often(&app, "edit", title, Arc::new(move |ctx: &Ctx| {
         let t = tools()?;
         let picture = deliver.as_ref().is_none_or(|d| !d.sound_only());
-        let mut opts = ExportOptions { voice: voice.unwrap_or(false), deliver, ..Default::default() };
+        let mut opts = ExportOptions { voice: voice.unwrap_or(false), deliver: deliver.clone(), ..Default::default() };
         let lut = match grade.as_ref().filter(|_| picture) {
             Some(s) => {
                 ctx.progress(0.0, Some("Working out the grade".into()));
@@ -318,7 +358,7 @@ pub fn job_edit_export(app: AppHandle, clips: Vec<EditClip>, grade: Option<Setti
             let _ = std::fs::remove_file(l);
         }
         r.map(|p| vec![p.to_string_lossy().into_owned()]).map_err(|e| e.to_string())
-    })
+    }))
 }
 
 #[derive(Serialize)]
@@ -352,7 +392,7 @@ pub async fn edit_graded_frame(path: String, time: f64, settings: Option<Setting
         let mut photo = grade_core::Photo { width: w, height: h, data: rgb.chunks_exact(3).map(|c| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0]).collect(), from_raw: false };
         if let Some(s) = settings {
             let clip = EditClip { path: path.clone(), info: None, keep: vec![], vol: None };
-            let key = format!("{path}");
+            let key = format!("{path}|{}", media_core::tone::of(&t, Path::new(&path)).turned());
             let analysis = {
                 static CACHE: Mutex<Option<(String, grade_core::Analysis)>> = Mutex::new(None);
                 let mut c = CACHE.lock().unwrap();

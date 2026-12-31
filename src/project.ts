@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open as pickFile, save as pickPlace } from "@tauri-apps/plugin-dialog";
 import { useSyncExternalStore } from "react";
 import { KEY as CAPTIONS, put } from "./keep";
+import { startFilmed } from "./Filmed";
 import { check as checkMedia, mediaPaths, moved } from "./relink";
 import { freeze, held, onWritten, parts, saveNow, saved } from "./work";
 
@@ -67,8 +68,9 @@ function meaning(key: string, text?: string): string {
     if (!some(v.lines)) return "";
   } else if (key === "video") {
     const [s, c] = [(v.sync ?? {}) as Json, (v.cap ?? {}) as Json];
-    if (!some(s.clips, s.recs, c.items, v.trailerItems)) return "";
-    m = { ...drop(v, "tab", "cutOpen"), sync: drop(s, "selectedClip"), cap: drop(c, "sel", "model", "language") };
+    const filmed = Object.keys((v.filmed ?? {}) as Json).length > 0;
+    if (!some(s.clips, s.recs, c.items, v.trailerItems)) return filmed ? JSON.stringify(v.filmed) : "";
+    m = { ...drop(v, "tab", "cutOpen", ...(filmed ? [] : ["filmed"])), sync: drop(s, "selectedClip"), cap: drop(c, "sel", "model", "language") };
   } else if (key === "photos") {
     if (!some(v.photos)) return "";
     m = { ...drop(v, "selected"), photos: [...(v.photos as string[])].sort() };
@@ -124,6 +126,7 @@ let touched = false;
 export async function startProject() {
   const s = saved<State>("project");
   if (s) state = { path: s.path ?? null, name: s.name ?? "", clean: s.clean ?? {}, sizes: s.sizes ?? {} };
+  await startFilmed();
   parts().photos = photoPart(await invoke<string | null>("catalog_load").catch(() => null));
   dirty();
   for (const e of ["pointerdown", "keydown", "drop"]) window.addEventListener(e, () => (touched = true), { capture: true, once: true });

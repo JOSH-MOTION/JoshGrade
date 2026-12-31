@@ -103,6 +103,21 @@ fn every_kind_of_export() {
         let (a, b) = (loud(&t, &out, 0.8, 2.0), loud(&t, &out, 3.8, 2.0));
         assert!((b - a - 6.02).abs() < 1.2, "voice {voice}: {a} and {b}");
     }
+    // a short video without any sound, and a short part of a loud one
+    let mute = dir.join("drone.mp4");
+    assert!(t.ffmpeg_cmd().args(["-y", "-f", "lavfi", "-i", "testsrc2=s=640x360:r=25:d=2,format=yuv420p", "-c:v", "libx264", "-preset", "ultrafast"]).arg(&mute).status().unwrap().success());
+    let i = ffmpeg::probe(&t, &mute).unwrap();
+    for (len, src) in [(1.0, &mute), (0.4, &mute), (1.0, &src)] {
+        let s = Scene::from_videos(vec![if src == &mute { i.clone() } else { info.clone() }]);
+        let music = serde_json::from_value(serde_json::json!({"path": src, "info": info, "start": 0.0, "len": len, "vol": 0.5})).unwrap();
+        for tracks in [vec![], if src == &mute { vec![] } else { vec![music] }] {
+            let out = dir.join("short.mp4");
+            multicam::render(&t, &s, &RenderSpec { cuts: vec![cut(0.0, len, 1.0)], tracks, ..Default::default() }, None, &out, &never, &mut |_| {}).unwrap();
+            assert!((ffmpeg::probe(&t, &out).unwrap().duration - len).abs() < 0.12);
+        }
+        let clip = [EditClip { path: src.to_string_lossy().into_owned(), info: None, keep: vec![Segment { start: 0.0, end: len }], vol: Some(0.5) }];
+        edit::export(&t, &clip, &ExportOptions { voice: true, ..Default::default() }, &dir.join("short.mp4"), &never, |_| {}).unwrap();
+    }
     // the timeline for Premiere carries the volume too
     let x = multicam::timeline_xml(&scene, &RenderSpec { cuts: vec![cut(0.0, 3.0, 0.5), cut(3.0, 6.0, 1.0)], levels: Some((0.5, 1.0)), ..Default::default() }, "x", &[]);
     assert!(x.contains("<value>0.25000</value>") && x.contains("<value>0.50000</value>"));

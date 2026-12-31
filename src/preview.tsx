@@ -49,6 +49,13 @@ export function struggles(path: string) {
   for (const l of wanted.values()) l.forEach((x) => x.path === path && (x.force = true));
   next();
 }
+/** The colours of this file changed: it needs another light copy, or none. */
+export function forgetLight(path: string) {
+  ready.delete(path);
+  failed.delete(path);
+  tell();
+  next();
+}
 export const playUrl = (path: string) => convertFileSrc(ready.get(path)?.src ?? path);
 export function useLight(paths: string[]) {
   const [, draw] = useState(0);

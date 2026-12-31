@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { FilmedIn, useFilmed } from "./Filmed";
 import { ExportWindow, Order } from "./ExportWindow";
 import { db, extOf, toDeliver } from "./deliver";
 import { keys } from "./keys";
@@ -115,6 +116,7 @@ export function EditTab({ items, setItems, toast, visible }: { items: EditItem[]
 
   // Graded preview frame (when paused, so it doesn't fight playback).
   const gradeKey = JSON.stringify(grade);
+  const filmed = useFilmed();
   useEffect(() => {
     if (!clip || !grade.on || !paused || !visible) {
       setGradeFrame(null);
@@ -131,7 +133,7 @@ export function EditTab({ items, setItems, toast, visible }: { items: EditItem[]
       clearTimeout(t);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clip?.path, gradeKey, paused, visible, Math.round(now * 4)]);
+  }, [clip?.path, gradeKey, filmed, paused, visible, Math.round(now * 4)]);
 
   // I / O / X keys like an editor
   useEffect(() => {
@@ -403,6 +405,7 @@ export function EditTab({ items, setItems, toast, visible }: { items: EditItem[]
               <span className="switch-ui" aria-hidden />
             </label>
           </div>
+          {clip && <FilmedIn paths={[clip.path]} what="this clip" />}
           {grade.on && (
             <>
               <div className="look-chips">

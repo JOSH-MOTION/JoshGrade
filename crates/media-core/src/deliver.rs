@@ -34,6 +34,16 @@ impl Default for Deliver {
     }
 }
 
+/// The loudness filter. Given less than three seconds it measures the whole of it, and silence
+/// then comes out as numbers no encoder takes; so a short sound is repeated for the measuring.
+pub fn even(how: &str, secs: f64) -> String {
+    if !(0.001..3.3).contains(&secs) {
+        return format!("loudnorm={how}");
+    }
+    let n = (secs * 48000.0).round().max(1.0);
+    format!("atrim=end_sample={n},aloop=loop={}:size={n},loudnorm={how},atrim=duration={secs:.5}", (3.3 / secs).ceil())
+}
+
 /// How much room the picture may take.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Room {
@@ -77,7 +87,7 @@ impl Deliver {
     /// Pictures a second, if they are to be other than the source's.
     pub fn speed(&self) -> Option<(f64, String)> {
         let (n, d) = self.fps;
-        (n > 0 && d > 0 && (1.0..=120.0).contains(&(n as f64 / d as f64))).then(|| (n as f64 / d as f64, format!("{n}/{d}")))
+        (n > 0 && d > 0 && (1.0..=240.0).contains(&(n as f64 / d as f64))).then(|| (n as f64 / d as f64, format!("{n}/{d}")))
     }
     /// The sound's own arguments for the finished file.
     pub fn sound_args(&self) -> Vec<String> {
@@ -94,10 +104,10 @@ impl Deliver {
         a.extend(["-ar".into(), if self.rate == 44100 { "44100" } else { "48000" }.into(), "-ac".into(), if self.channels == 1 { "1" } else { "2" }.into()]);
         a
     }
-    /// Filters that bring the sound to its loudness.
-    pub fn loudness(&self) -> String {
+    /// Filters that bring `secs` of sound to its loudness.
+    pub fn loudness(&self, secs: f64) -> String {
         match self.level {
-            Some(l) => format!("aresample=48000,loudnorm=I={:.1}:TP=-1.5:LRA=9,aresample=48000", l.clamp(-40.0, -8.0)),
+            Some(l) => format!("aresample=48000,{},aresample=48000", even(&format!("I={:.1}:TP=-1.5:LRA=9", l.clamp(-40.0, -8.0)), secs)),
             None => "aresample=48000".into(),
         }
     }
@@ -110,7 +120,7 @@ mod tests {
     fn what_the_window_leaves_out_is_as_before() {
         let d: Deliver = serde_json::from_str("{}").unwrap();
         assert_eq!(d, Deliver::default());
-        assert_eq!(d.loudness(), crate::edit::LOUDNESS);
+        assert_eq!(d.loudness(60.0), "aresample=48000,loudnorm=I=-14.0:TP=-1.5:LRA=9,aresample=48000");
         assert_eq!((d.ext(), d.sound_only(), d.room(), d.speed()), ("mp4", false, Room::High, None));
         let d: Deliver = serde_json::from_str(r#"{"format":"mp3","level":null,"fps":[30000,1001],"mbps":6}"#).unwrap();
         assert_eq!((d.ext(), d.sound_only(), d.has_sound(), d.level, d.room()), ("mp3", true, true, None, Room::Mbps(6.0)));

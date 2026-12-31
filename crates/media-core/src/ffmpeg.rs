@@ -24,6 +24,16 @@ pub fn command(exe: &Path) -> Command {
     c
 }
 
+/// The same command once more.
+pub fn same(c: &Command) -> Command {
+    let mut n = command(Path::new(c.get_program()));
+    n.args(c.get_args());
+    if let Some(d) = c.get_current_dir() {
+        n.current_dir(d);
+    }
+    n
+}
+
 impl Tools {
     /// Find ffmpeg/ffprobe: next to this program (bundled app), then $JOSHGRADE_FFMPEG_DIR,
     /// then common install locations and $PATH.

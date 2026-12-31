@@ -152,7 +152,7 @@ A project says where its files are; it doesn't hold copies. If some aren't there
 
 Keys: Space or J K L play, V choose, C cut, S split, M marker, I O mark in Source, `,` insert, `.` lay over, arrows one frame, Home and End, Delete, Cmd+Z undo, Cmd+S save, `` ` `` only the picture.
 
-iPhone and camera HDR clips (HLG and HDR10) are brought to normal colours first, then graded, so the screen, the grade and the export agree and the video looks right everywhere. Log footage (S-Log, C-Log, V-Log) can't be recognised by itself: auto colour improves it, but convert it with the camera's LUT first for the best result.
+iPhone and camera HDR clips (HLG and HDR10) are brought to normal colours first, then graded, so the screen, the grade and the export agree and the video looks right everywhere. **Log footage** (flat and grey) is turned into a normal picture first, too: Canon C-Log, C-Log2 and C-Log3, Sony S-Log2 and S-Log3, Panasonic V-Log, Fujifilm F-Log and F-Log2, Nikon N-Log, DJI D-Log and Apple Log, with the curves and colour spaces the makers publish. Many Canon and Sony cameras write in the file that it is log, and then it happens by itself; otherwise choose it under *Colour › Filmed in* (Timeline) or *Grade* (Edit). DJI's D-Log M isn't published, so it isn't there: use DJI's own LUT for it.
 
 Sharpen, grain, telephone, echo and music that goes down under speech are only in the export and in *Preview a minute*.
 
@@ -179,6 +179,8 @@ Timeline and Edit open the same window. Choose a preset (YouTube, Reels and TikT
 It shows about how big the file will be. A name that is taken gets a number; nothing is written over.
 
 ## Background jobs
+
+Long videos are made in parts of at most 40 seconds. If something goes wrong (the video chip gives up, a drive falls asleep) only that part is made again, with the processor if the chip is gone. If an export fails for good, or the app is closed, the parts are kept for two days beside the result: **Try again**, or export with the same settings, goes on from there. The computer is kept awake while something is exported; closing a laptop's lid still puts it to sleep.
 
 Exports run in the background: saving synced videos, burning captions and edit exports. **Jobs** (bottom left) shows the percentage and the time left of each, lets you stop it (nothing half-finished is left behind) and opens the result. The computer's video chip does the encoding when it has one that works (Apple, NVIDIA, AMD, Intel); otherwise the processor does. You can run several at once and keep grading photos while they run.
 

@@ -6,6 +6,7 @@
 //! source is brought to the same form first, every trip through RGB names its matrix, and the
 //! result is labelled.
 use crate::ffmpeg::{self, Tools};
+use crate::log::{self, Log};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -39,10 +40,29 @@ pub struct Colour {
     full: bool,
     rgb: bool,
     hdr: Option<Hdr>,
+    /// Filmed in log, as the camera wrote down or as was chosen in the app.
+    log: Option<Log>,
 }
+
+/// Which files were filmed in log, chosen in the app. "" = not log, whatever the camera says.
+pub fn say_log(files: HashMap<PathBuf, String>) {
+    *LOGS.lock().unwrap() = Some(files);
+}
+static LOGS: Mutex<Option<HashMap<PathBuf, String>>> = Mutex::new(None);
 
 /// How a file says its colours. Remembered while the app runs.
 pub fn of(tools: &Tools, path: &Path) -> Colour {
+    let mut c = said(tools, path);
+    if let Some(id) = LOGS.lock().unwrap().as_ref().and_then(|m| m.get(path)) {
+        c.log = log::by_id(id);
+    }
+    if c.log.is_some() {
+        c.hdr = None;
+    }
+    c
+}
+
+fn said(tools: &Tools, path: &Path) -> Colour {
     type Seen = Mutex<Option<HashMap<(PathBuf, Option<std::time::SystemTime>), Colour>>>;
     static SEEN: Seen = Mutex::new(None);
     let key = (path.to_path_buf(), std::fs::metadata(path).and_then(|m| m.modified()).ok());
@@ -56,7 +76,10 @@ pub fn of(tools: &Tools, path: &Path) -> Colour {
     let Ok(out) = out else { return Colour::default() };
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k)?.strip_prefix('=')).unwrap_or("").to_string();
-    let c = read(&get("pix_fmt"), &get("color_range"), &get("color_space"), &get("color_transfer"), get("width").parse().unwrap_or(0), get("height").parse().unwrap_or(0));
+    let mut c = read(&get("pix_fmt"), &get("color_range"), &get("color_space"), &get("color_transfer"), get("width").parse().unwrap_or(0), get("height").parse().unwrap_or(0));
+    if !c.rgb && !crate::fx::is_picture(&path.to_string_lossy()) {
+        c.log = log::told(path).and_then(|t| t.log).and_then(log::by_id);
+    }
     SEEN.lock().unwrap().get_or_insert_with(HashMap::new).insert(key, c);
     c
 }
@@ -77,19 +100,41 @@ fn read(pix: &str, range: &str, space: &str, transfer: &str, w: u32, h: u32) -> 
         "smpte2084" => Some(Hdr::Pq),
         _ => None,
     };
-    Colour { matrix: if rgb { None } else { matrix }, full: range == "pc" || pix.starts_with("yuvj"), rgb, hdr: hdr.filter(|_| !rgb) }
+    Colour { matrix: if rgb { None } else { matrix }, full: range == "pc" || pix.starts_with("yuvj"), rgb, hdr: hdr.filter(|_| !rgb), log: None }
 }
 
 impl Colour {
-    pub fn is_hdr(&self) -> bool {
-        self.hdr.is_some()
+    /// Its numbers aren't those of a normal picture: it has to be turned into one first.
+    pub fn is_special(&self) -> bool {
+        self.hdr.is_some() || self.log.is_some()
+    }
+    pub fn log(&self) -> Option<Log> {
+        self.log
+    }
+    /// How it is turned, for the names of light copies ("" = it isn't).
+    pub fn turned(&self) -> &'static str {
+        match (self.log, self.hdr) {
+            (Some(l), _) => l.id,
+            (_, Some(_)) => "sdr",
+            _ => "",
+        }
+    }
+    /// The table that turns it, and how the numbers are read for it.
+    fn special(&self) -> Option<std::io::Result<(PathBuf, String)>> {
+        if let Some(l) = self.log {
+            // read as bare numbers, so that nothing below black or above white is lost
+            let l = l.ready(self.full);
+            let how = format!(":in_color_matrix={}:in_range=pc,format=gbrp10le,{}", self.matrix.unwrap_or("bt709"), l.stretch());
+            return Some(l.cube().map(|c| (c, how)));
+        }
+        self.hdr.map(|h| hdr_cube(h).map(|c| (c, format!("{},format=gbrp10le", self.read()))))
     }
 
     /// The picture as 8-bit RGB in the common form's colours, for looking at and for working out a
     /// grade: exactly what the export will put that grade on.
     pub fn rgb(&self, scale: &str) -> std::io::Result<String> {
-        Ok(match self.hdr {
-            Some(h) => format!("scale={scale}{},format=gbrp10le,lut3d=file='{}':interp=tetrahedral,format=rgb24", self.read(), crate::edit::filter_path(&hdr_cube(h)?.to_string_lossy())),
+        Ok(match self.special().transpose()? {
+            Some((cube, how)) => format!("scale={scale}{how},lut3d=file='{}':interp=tetrahedral,format=rgb24", crate::edit::filter_path(&cube.to_string_lossy())),
             None => format!("scale={scale}{},format=rgb24", self.read()),
         })
     }
@@ -103,11 +148,10 @@ impl Colour {
     }
 
     /// Scale (its options) and `rest` (filters ending in a comma, or nothing), into the common
-    /// form. HDR is brought to SDR here, before any grade: grades are worked out on `rgb`.
+    /// form. HDR and log are brought to SDR here, before any grade: grades are worked out on `rgb`.
     pub fn bring(&self, scale: &str, rest: &str) -> std::io::Result<String> {
-        if let Some(h) = self.hdr {
-            let cube = hdr_cube(h)?;
-            return Ok(format!("scale={scale}{},format=gbrp10le,{rest}lut3d=file='{}':interp=tetrahedral,{TO_YUV}", self.read(), crate::edit::filter_path(&cube.to_string_lossy())));
+        if let Some((cube, how)) = self.special().transpose()? {
+            return Ok(format!("scale={scale}{how},{rest}lut3d=file='{}':interp=tetrahedral,{TO_YUV}", crate::edit::filter_path(&cube.to_string_lossy())));
         }
         let mut s = format!("scale={scale}");
         if self.rgb {

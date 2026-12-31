@@ -36,9 +36,6 @@ pub struct EditClip {
     pub vol: Option<f64>,
 }
 
-/// Final loudness for online video.
-pub const LOUDNESS: &str = "aresample=48000,loudnorm=I=-14:TP=-1.5:LRA=9,aresample=48000";
-
 /// Voice clean-up for speech in a hall, set from this recording's own noise: rumble out, steady
 /// hiss and fan noise down, the gaps between words quieter, mud down and clarity up, then gentle
 /// compression so quiet words stay audible. `parts` = (start, length) of the pieces to measure.
@@ -157,14 +154,16 @@ fn chip_args(enc: &str, room: Room, w: u32, h: u32, fps: f64) -> Vec<String> {
 /// the best picture was asked for.
 fn own_args(hevc: bool, room: Room, quick: bool, w: u32, h: u32, fps: f64) -> Vec<String> {
     let k = kbps(room, hevc, w, h, fps);
-    let crf = match room { Room::Medium => 23, Room::Small => 28, _ => 18 } + if hevc { 2 } else { 0 } - if !quick && room == Room::High { 1 } else { 0 };
+    let crf = match room { Room::Medium => 23, Room::Small => 28, _ => 18 } + if hevc { 2 } else { 0 };
     let mut a: Vec<String> = ["-c:v", if hevc { "libx265" } else { "libx264" }, "-preset", if quick { "veryfast" } else if hevc { "medium" } else { "slow" }].map(String::from).to_vec();
     match room {
         Room::Mbps(_) => a.extend(["-b:v".into(), format!("{k:.0}k")]),
         _ => a.extend(["-crf".into(), crf.to_string()]),
     }
-    if room != Room::High {
-        a.extend(["-maxrate".into(), format!("{:.0}k", k * 1.5), "-bufsize".into(), format!("{:.0}k", k * 2.0)]);
+    // taking its time it also keeps a camera's noise, which can cost several times the room
+    let cap = match (room, quick) { (Room::High, true) => None, (Room::High, false) => Some(2.0), _ => Some(1.5) };
+    if let Some(c) = cap {
+        a.extend(["-maxrate".into(), format!("{:.0}k", k * c), "-bufsize".into(), format!("{:.0}k", k * c * 1.5)]);
     }
     if hevc {
         a.extend(["-tag:v".into(), "hvc1".into(), "-x265-params".into(), "log-level=error".into()]);
@@ -212,7 +211,6 @@ fn finishes(mut cmd: std::process::Command, secs: u64) -> Option<String> {
     }
 }
 
-static CHIP_USED: AtomicBool = AtomicBool::new(false);
 static CHIP_OFF: AtomicBool = AtomicBool::new(false);
 
 /// H.264 settings for a finished video: the computer's video chip if it has one that works, else
@@ -235,7 +233,7 @@ pub fn picture_args(tools: &Tools, d: &Deliver, w: u32, h: u32, fps: f64) -> Vec
 fn codec(tools: &Tools, hevc: bool, room: Room, chip: bool, w: u32, h: u32, fps: f64) -> Vec<String> {
     type Known = std::sync::Mutex<Option<std::collections::HashMap<String, Option<Vec<String>>>>>;
     static KNOWN: Known = std::sync::Mutex::new(None);
-    if chip && !CHIP_OFF.load(Ordering::Relaxed) && std::env::var_os("JOSHGRADE_NO_CHIP").is_none() {
+    if chip && !BY_HAND.with(|b| b.get()) && !CHIP_OFF.load(Ordering::Relaxed) && std::env::var_os("JOSHGRADE_NO_CHIP").is_none() {
         let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
         let found = known.get_or_insert_with(Default::default).entry(format!("{hevc} {room:?} {w} {h} {fps:.3}")).or_insert_with(|| {
             let mut cmd = crate::ffmpeg::command(&tools.ffmpeg);
@@ -245,21 +243,28 @@ fn codec(tools: &Tools, hevc: bool, room: Room, chip: bool, w: u32, h: u32, fps:
             chips(hevc).iter().filter(|e| list.contains(&format!(" {e} "))).map(|e| chip_args(e, room, w, h, fps)).find(|a| chip_works(tools, a, (w, h), fps))
         });
         if let Some(a) = found {
-            CHIP_USED.store(true, Ordering::Relaxed);
             return a.clone();
         }
     }
     own_args(hevc, room, chip, w, h, fps)
 }
 
-/// Runs an export; if it fails while the video chip was in use (a driver giving up half way, or
-/// another program holding the chip), once more on the processor alone.
-pub fn hardware_or_not<T>(mut f: impl FnMut() -> Result<T, Error>) -> Result<T, Error> {
-    CHIP_USED.store(false, Ordering::Relaxed);
-    match f() {
-        Err(Error::Other(_)) if CHIP_USED.load(Ordering::Relaxed) && !CHIP_OFF.swap(true, Ordering::Relaxed) => f(),
-        r => r,
+/// Does the chip still answer? If not it isn't used again until the app is started anew.
+pub(crate) fn chip_ready(tools: &Tools, args: &[String], size: (u32, u32), fps: f64) -> bool {
+    let args: Vec<String> = args.iter().take(args.iter().position(|a| a == "-pix_fmt").unwrap_or(args.len())).cloned().collect();
+    let ok = chip_works(tools, &args, size, if fps > 1.0 { fps } else { 25.0 });
+    if !ok {
+        CHIP_OFF.store(true, Ordering::Relaxed);
     }
+    ok
+}
+thread_local! { static BY_HAND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+/// Whatever `f` asks for here, it gets the processor's settings.
+pub(crate) fn no_chip<T>(f: impl FnOnce() -> T) -> T {
+    BY_HAND.with(|b| b.set(true));
+    let r = f();
+    BY_HAND.with(|b| b.set(false));
+    r
 }
 
 /// Escape a path for use inside an ffmpeg filter argument.
@@ -267,7 +272,8 @@ pub fn filter_path(p: &str) -> String {
     p.replace('\\', "/").replace(':', "\\:").replace('\'', "\\'")
 }
 
-/// Export the edit as one MP4. `progress(fraction)` is called as it renders.
+/// Export the edit as one video (or sound alone): each kept part is a shot on a timeline, which is
+/// made in short parts like the Timeline's. `progress(fraction)` is called as it renders.
 pub fn export(
     tools: &Tools,
     clips: &[EditClip],
@@ -276,143 +282,45 @@ pub fn export(
     cancel: &AtomicBool,
     mut progress: impl FnMut(f32),
 ) -> Result<PathBuf, Error> {
-    hardware_or_not(|| export_once(tools, clips, opts, out, cancel, &mut progress))
-}
-
-fn export_once(tools: &Tools, clips: &[EditClip], opts: &ExportOptions, out: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<PathBuf, Error> {
+    use crate::fx::Op;
+    use crate::multicam::{self, Cut, RenderSpec, Scene};
     let mut infos = Vec::new();
     for c in clips {
         let info = match &c.info {
             Some(i) if i.duration > 0.0 => i.clone(),
             _ => ffmpeg::probe(tools, Path::new(&c.path))?,
         };
-        infos.push(info);
+        infos.push(MediaInfo { path: c.path.clone(), ..info });
     }
-    let first = infos.iter().find(|i| i.has_video).ok_or_else(|| Error::Other("Add at least one video.".into()))?;
-    let d = opts.deliver.clone().unwrap_or(Deliver { level: opts.voice.then_some(-14.0), ..Default::default() });
-    let (picture, sound) = (!d.sound_only(), d.has_sound());
+    let first = infos.iter().find(|i| i.has_video).ok_or_else(|| Error::Other("Add at least one video.".into()))?.clone();
+    let mut d = opts.deliver.clone().unwrap_or(Deliver { level: opts.voice.then_some(-14.0), ..Default::default() });
     let (mut w, mut h) = (opts.width.unwrap_or(first.width).max(16), opts.height.unwrap_or(first.height).max(16));
     if d.short > 0 {
         // the same shape, another size
         let k = d.short as f64 / w.min(h) as f64;
         (w, h) = ((w as f64 * k).round() as u32, (h as f64 * k).round() as u32);
     }
-    let (w, h) = (w / 2 * 2, h / 2 * 2);
-    let own = if first.fps() > 1.0 && first.fps_den > 0 { (first.fps(), format!("{}/{}", first.fps_num, first.fps_den)) } else { (30.0, "30".into()) };
-    let (fps, fps_str) = d.speed().unwrap_or(own);
-
-    let mut graph = String::new();
-    let mut parts: Vec<(String, String)> = Vec::new(); // (video label, audio label) in order
-    let mut total = 0.0;
-    let mut loud: Vec<(f64, f64, f64)> = Vec::new(); // (from, length, volume) of each clip in the result
-    for (i, (c, info)) in clips.iter().zip(&infos).enumerate() {
-        let began = total;
-        let segs = clean(&c.keep, info.duration);
-        if segs.is_empty() {
-            continue;
-        }
-        let n = segs.len();
-        if info.has_video && picture {
-            graph.push_str(&format!("[{i}:v:0]split={n}"));
-            for k in 0..n {
-                graph.push_str(&format!("[sv{i}_{k}]"));
-            }
-            graph.push(';');
-        }
-        if info.has_audio && sound {
-            let clean = if opts.voice {
-                // listen to a few stretches of the clip rather than all of it
-                let d = info.duration;
-                format!("{},", voice_chain(tools, Path::new(&c.path), &[(0.0, 25.0), (d * 0.35, 25.0), (d * 0.7, 25.0)]))
-            } else {
-                String::new()
-            };
-            graph.push_str(&format!("[{i}:a:0]{clean}asplit={n}"));
-            for k in 0..n {
-                graph.push_str(&format!("[sa{i}_{k}]"));
-            }
-            graph.push(';');
-        }
-        for (k, s) in segs.iter().enumerate() {
-            let (v, a) = (format!("v{i}_{k}"), format!("a{i}_{k}"));
-            if !picture {
-            } else if info.has_video {
-                let form = crate::tone::of(tools, Path::new(&c.path)).bring(&format!("{w}:{h}:force_original_aspect_ratio=decrease"), &format!("pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps_str},"))?;
-                graph.push_str(&format!("[sv{i}_{k}]trim=start={:.4}:end={:.4},setpts=PTS-STARTPTS,{form}[{v}];", s.start, s.end));
-            } else {
-                graph.push_str(&format!("color=c=black:s={w}x{h}:r={fps_str}:d={:.4},format=yuv420p,{}[{v}];", s.len(), crate::tone::TAG));
-            }
-            if !sound {
-            } else if info.has_audio {
-                // tiny fades so cuts never click
-                let fade = (s.len() / 4.0).min(0.012);
-                graph.push_str(&format!(
-                    "[sa{i}_{k}]atrim=start={:.4}:end={:.4},asetpts=PTS-STARTPTS,aresample=48000,aformat=channel_layouts=stereo,afade=t=in:d={fade:.4},afade=t=out:st={:.4}:d={fade:.4}[{a}];",
-                    s.start, s.end, (s.len() - fade).max(0.0)
-                ));
-            } else {
-                graph.push_str(&format!("anullsrc=r=48000:cl=stereo,atrim=duration={:.4}[{a}];", s.len()));
-            }
-            parts.push((v, a));
-            total += s.len();
-        }
-        loud.push((began, total - began, c.vol.unwrap_or(1.0)));
+    if d.speed().is_none() {
+        // the first clip's own speed, whatever it is
+        d.fps = if first.fps() > 1.0 { (first.fps_num, first.fps_den) } else { (30, 1) };
     }
-    if parts.is_empty() {
+    let scene = Scene::from_videos(infos.clone());
+    let mut cuts: Vec<Cut> = Vec::new();
+    for ((c, info), s) in clips.iter().zip(&infos).zip(&scene.sources) {
+        for k in clean(&c.keep, info.duration) {
+            let mut ops = vec![Op { k: "fit".into(), v: vec![] }];
+            if let Some(v) = c.vol {
+                ops.push(Op { k: "vol".into(), v: vec![v] });
+            }
+            cuts.push(Cut { start: s.start + k.start, end: s.start + k.end, ops, ..Default::default() });
+        }
+    }
+    if cuts.is_empty() {
         return Err(Error::Other("Nothing left to export: every part was cut.".into()));
     }
-    for (v, a) in &parts {
-        if picture {
-            graph.push_str(&format!("[{v}]"));
-        }
-        if sound {
-            graph.push_str(&format!("[{a}]"));
-        }
-    }
-    graph.push_str(&format!("concat=n={}:v={}:a={}{}{}", parts.len(), picture as u8, sound as u8, if picture { "[cv]" } else { "" }, if sound { "[ca]" } else { "" }));
-    let vout = if let Some(l) = opts.lut.as_ref().filter(|_| picture) {
-        graph.push_str(&format!(";[cv]{}[gv]", crate::tone::lut(l)));
-        "[gv]"
-    } else {
-        "[cv]"
-    };
-    // a clip's own volume comes after levelling, or levelling would undo it
-    let vol = crate::fx::volumes(&loud);
-    let aout = if sound && (d.level.is_some() || vol.is_some()) {
-        graph.push_str(&format!(";[ca]{}{}[va]", d.loudness(), vol.map(|v| format!(",{v}")).unwrap_or_default()));
-        "[va]"
-    } else {
-        "[ca]"
-    };
-    // Long filter graphs go in a file (command lines have a length limit).
-    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let tmp = std::env::temp_dir().join(format!("joshgrade-edit-{}-{}.txt", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-    std::fs::write(&tmp, &graph)?;
-    if let Some(d) = out.parent() {
-        std::fs::create_dir_all(d)?;
-    }
-    let mut cmd = tools.ffmpeg_cmd();
-    cmd.arg("-y");
-    for c in clips {
-        cmd.arg("-i").arg(&c.path);
-    }
-    cmd.arg(if script_flag_new(tools) { "-/filter_complex" } else { "-filter_complex_script" }).arg(&tmp);
-    if picture {
-        cmd.args(["-map", vout]).args(picture_args(tools, &d, w, h, fps)).args(crate::tone::LABEL);
-    }
-    if sound {
-        cmd.args(["-map", aout]).args(d.sound_args());
-    }
-    if matches!(d.ext(), "mp4" | "mov" | "m4a") {
-        cmd.args(["-movflags", "+faststart"]);
-    }
-    cmd.arg(out);
-    let r = run_with_progress(cmd, total, cancel, progress);
-    let _ = std::fs::remove_file(&tmp);
-    if r.is_err() {
-        let _ = std::fs::remove_file(out);
-    }
-    r.map(|_| out.to_path_buf())
+    let luts = opts.lut.iter().flat_map(|l| cuts.iter().map(|_| Some(l.clone()))).collect();
+    let spec = RenderSpec { cuts, luts, voice: opts.voice, deliver: Some(d), frame: Some((w / 2 * 2, h / 2 * 2)), ..Default::default() };
+    multicam::render(tools, &scene, &spec, None, out, cancel, &mut progress)
 }
 
 /// Run ffmpeg, reporting progress (0..1) from its `-progress` output; cancellable.

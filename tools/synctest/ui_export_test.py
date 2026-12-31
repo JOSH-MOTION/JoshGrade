@@ -4,13 +4,13 @@ and a running export says how far it is. Env as ui_timeline_test.py; BROLL = a s
 import os
 src5 = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "ui_editor_test.py")).read()
 exec(src5[src5.index("import os"):src5.index("\nwith sync_playwright()")])
-MOCK = MOCK.replace("if(cmd==='work_missing') return [];", "if(cmd==='work_missing') return args.paths.filter(p=>p.includes('_edit'));", 1).replace("'job_caption_clear',", "'job_edit_export','job_caption_clear',", 1); MOCK = MOCK.replace("options.title.startsWith", "options.title?.startsWith"); assert "_edit" in MOCK and "'job_edit_export'" in MOCK
+MOCK = MOCK.replace("if(cmd==='work_missing') return [];", "if(cmd==='work_missing') return args.paths.filter(p=>p.includes('_edit'));", 1).replace("'job_caption_clear',", "'job_edit_export','job_again','job_caption_clear',", 1); MOCK = MOCK.replace("options.title.startsWith", "options.title?.startsWith"); assert "_edit" in MOCK and "'job_edit_export'" in MOCK
 MOCK = MOCK.replace("transformCallback:", "HEAR: (window.HEAR={}), transformCallback:", 1)
 LISTEN = "(()=>{const t=window.__TAURI_INTERNALS__;const was=t.invoke;t.invoke=(c,a)=>{if(c==='plugin:event|listen'){(window.HEAR[a.event]??=[]).push(a.handler)}return was(c,a)}})()"
 DIR = OUT + "/made"; shutil.rmtree(DIR, ignore_errors=True); os.makedirs(DIR)
 eng5 = engine
 def engine(cmd, args):
-    if cmd == "job_edit_export": SEEN[cmd] = json.loads(args); return "9"
+    if cmd in ("job_edit_export", "job_again"): SEEN[cmd] = json.loads(args); return "9"
     return eng5(cmd, args)
 def level(f, a, n):
     r = subprocess.run(["ffmpeg", "-hide_banner", "-ss", str(a), "-t", str(n), "-i", f, "-vn", "-af", "volumedetect", "-f", "null", "-"], capture_output=True, text=True).stderr
@@ -82,6 +82,7 @@ with sync_playwright() as p:
     for i in range(1, 12): emit({"progress": .3 + i * .012}); time.sleep(1)
     t = pg.locator(".jobs").inner_text(); ok("percentage and time left", "43%" in t and "Exporting 43%" in t and "minute left" in t.lower() and "Making the video" in t, t); shot(8)
     emit({"progress": .9999}); time.sleep(.2); ok("never 100% before it is there", "99%" in pg.locator(".jobs-btn").inner_text()); emit({"state": "done", "progress": 1, "outputs": ["/x/Sunday.mp4"], "message": None}); time.sleep(.3); ok("done", "Saved Sunday.mp4" in pg.locator(".jobs").inner_text())
+    emit({"id": 10, "title": "Video – Wedding", "progress": .97}); emit({"id": 10, "title": "Video – Wedding", "state": "failed", "progress": .97, "again": True, "message": "The drive you are saving to is full. What was made so far is kept."}); time.sleep(.3); SEEN.pop("job_again", None); pg.locator(".job.failed").get_by_role("button", name="Try again").click(); time.sleep(.5); ok("a failed one says why, and can be tried again", SEEN.get("job_again") == {"id": 10} and pg.locator(".job.failed").count() == 0, SEEN.get("job_again"))
     # ---- the Edit tab
     pg.get_by_role("tab", name="Edit", exact=True).click(); time.sleep(.4); pg.locator("button:visible", has_text=re.compile("Add videos")).first.click(); time.sleep(1.5)
     pg.locator("#e-vol").fill("40"); time.sleep(.5); ok("Edit: the clip plays lower", abs(pg.evaluate("document.querySelector('.edit-player video').volume") - .4) < .01); shot(10)

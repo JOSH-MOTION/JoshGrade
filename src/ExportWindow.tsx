@@ -1,4 +1,5 @@
 import { ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { open as pickPath } from "@tauri-apps/plugin-dialog";
 import { missingFiles } from "./work";
 import { Choice, extOf, FORMATS, LEVELS, megabytes, mbpsOf, PLAIN, Preset, PRESETS, SIZES, SOUNDS, SPEEDS } from "./deliver";
@@ -77,6 +78,13 @@ export function ExportWindow({ ask, onClose, onExport }: { ask: ExportAsk; onClo
   const [busy, setBusy] = useState(false);
   const [gone, setGone] = useState(false); // the folder isn't there (a drive that was unplugged)
   useEffect(() => void (dir && missingFiles([dir]).then((m) => setGone(m.length > 0))), [dir]);
+  const [free, setFree] = useState<number | null>(null); // megabytes on that drive
+  useEffect(() => {
+    let off = false;
+    setFree(null);
+    if (dir) invoke<number | null>("disk_free", { path: dir }).then((b) => !off && setFree(typeof b === "number" ? b / 1e6 : null)).catch(() => {});
+    return () => void (off = true);
+  }, [dir]);
   const box = useRef<HTMLDivElement>(null);
   const set = (p: Partial<Choice>) => setC((x) => ({ ...x, ...p }));
   useEffect(() => {
@@ -100,6 +108,9 @@ export function ExportWindow({ ask, onClose, onExport }: { ask: ExportAsk; onClo
   const mb = sizes.reduce((x, [w, h]) => x + megabytes(c, w, h, fps, len), 0) / (picture ? 1 : sizes.length);
   const speed = (f: number) => `${+f.toFixed(3)} fps`;
   const bigger = picture && c.short > Math.min(ask.source.w, ask.source.h);
+  // the parts and the finished file are both there for a moment
+  const need = mb * (picture ? 2 : 1) + 100;
+  const tight = free !== null && free < need;
   const rateNow = mbpsOf(c, ...sizes[0], fps);
 
   const go = async () => {
@@ -201,6 +212,7 @@ export function ExportWindow({ ask, onClose, onExport }: { ask: ExportAsk; onClo
           <dl>
             <dt>Your video</dt><dd>{ask.source.w} × {ask.source.h}, {speed(ask.source.fps[0] / Math.max(1, ask.source.fps[1]))}, {clock(ask.length)}</dd>
             <dt>The export</dt><dd>{picture ? `${sizes.map((s) => s.join(" × ")).join(" and ")}, ${speed(fps)}, ` : ""}{clock(len)}, {picture && !prores && !(c.mbps > 0) ? "up to about" : "about"} {sizeText(mb)}</dd>
+            {free !== null && <><dt>Free there</dt><dd className={tight ? "warn-text" : ""}>{sizeText(free)}{tight ? `. While it is made the export needs about ${sizeText(need)}.` : ""}</dd></>}
           </dl>
           <button onClick={onClose}>Cancel</button>
           <button className="primary" disabled={!!wrong || !name.trim() || !dir || gone || busy} onClick={go}>Export</button>

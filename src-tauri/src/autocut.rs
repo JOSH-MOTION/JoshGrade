@@ -329,7 +329,7 @@ pub async fn cut_graded_frame(state: CSt<'_>, scene: Scene, main: usize, file: u
     blocking(move || {
         let t = tools()?;
         let s = scene.sources.get(file).ok_or("no such clip")?;
-        let key = format!("{}|{main}|{}", s.path, serde_json::to_string(&grade).unwrap_or_default());
+        let key = format!("{}|{}|{main}|{}", s.path, media_core::tone::of(&t, Path::new(&s.path)).turned(), serde_json::to_string(&grade).unwrap_or_default());
         let had = st.cubes.lock().unwrap().get(&key).cloned();
         let cube = match had {
             Some(c) => c,
@@ -497,10 +497,12 @@ pub fn job_autocut(app: AppHandle, state: CSt<'_>, scene: Scene, spec: RenderSpe
     multicam::describe(&scene, &watched, &mut spec.cuts);
     let d = spec.deliver.clone().unwrap_or_default();
     let alone = d.sound_only();
-    jobs::start(&app, "autocut", format!("{} – {name}", if alone { "Sound" } else { "Video" }), move |ctx| {
+    let title = format!("{} – {name}", if alone { "Sound" } else { "Video" });
+    jobs::start_often(&app, "autocut", title, Arc::new(move |ctx: &jobs::Ctx| {
         let t = tools()?;
         let dir = Path::new(&out_dir);
-        let grade = grade.filter(|_| !alone);
+        let mut spec = spec.clone();
+        let grade = grade.clone().filter(|_| !alone);
         let first = if grade.is_some() { 0.05 } else { 0.0 };
         let _luts = luts(&t, &scene, &watched, &mut spec, &grade, &ctx.cancel, &mut |p| ctx.progress(p as f32 * first, Some("Matching the colour of each camera".into())))?;
         let kinds: Vec<bool> = if alone { vec![false] } else { [(shape.wide, false), (shape.tall, true)].into_iter().filter(|k| k.0).map(|k| k.1).collect() };
@@ -517,13 +519,13 @@ pub fn job_autocut(app: AppHandle, state: CSt<'_>, scene: Scene, spec: RenderSpe
             let p = multicam::render(&t, &scene, &spec, f.as_deref(), &out, &ctx.cancel, &mut |p| ctx.progress(first + (0.999 - first) * (i as f32 + p) / n, Some(msg.into()))).map_err(|e| e.to_string())?;
             outs.push(p.to_string_lossy().into_owned());
         }
-        if let Some(c) = srt.filter(|c| !c.is_empty()) {
+        if let Some(c) = srt.as_ref().filter(|c| !c.is_empty()) {
             let out = free(dir, &name, "srt");
-            std::fs::write(&out, media_core::captions::to_srt(&c)).map_err(|e| e.to_string())?;
+            std::fs::write(&out, media_core::captions::to_srt(c)).map_err(|e| e.to_string())?;
             outs.push(out.to_string_lossy().into_owned());
         }
         Ok(outs)
-    })
+    }))
 }
 
 /// The unusable parts of one clip (Edit tab: "Remove bad scenes").

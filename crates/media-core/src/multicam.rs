@@ -13,7 +13,8 @@
 use crate::tone;
 use crate::fx::{self, Op};
 use crate::deliver::Deliver;
-use crate::edit::{filter_path, picture_args, run_with_progress, voice_chain};
+use crate::edit::{filter_path, run_with_progress, voice_chain};
+use crate::parts::{self, Encoder, Work};
 use crate::ffmpeg::{self, MediaInfo, Tools};
 use crate::lower::{self, Lower};
 use crate::sync::SyncReport;
@@ -23,7 +24,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Seconds per decision step.
 pub const SLOT: f64 = 0.5;
@@ -707,7 +708,7 @@ impl Default for PlanOptions {
 }
 
 /// One shot in the finished video.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Cut {
     pub start: f64,
     pub end: f64,
@@ -1147,6 +1148,8 @@ pub struct RenderSpec {
     pub draft: bool,
     /// What to save it as. None = an H.264 video like the main camera's.
     pub deliver: Option<Deliver>,
+    /// Exactly this size, whatever the shape. None = wide or tall, from the main camera.
+    pub frame: Option<(u32, u32)>,
 }
 
 /// A clip or a photo that covers the shots for a while; the sound goes on under it.
@@ -1197,6 +1200,9 @@ pub struct Captions {
 }
 
 pub fn size(scene: &Scene, spec: &RenderSpec) -> (u32, u32) {
+    if let Some(f) = spec.frame {
+        return f;
+    }
     let big = scene.sources.iter().filter(|s| s.camera == Some(spec.main) && !fx::is_picture(&s.path)).map(|s| s.info.width.max(s.info.height)).max().unwrap_or(1920);
     let asked = spec.deliver.as_ref().map(|d| d.short).filter(|s| *s > 0 && !spec.draft).map(|s| s.clamp(144, 4320) / 2 * 2);
     if let Some(s) = asked {
@@ -1247,11 +1253,34 @@ fn frames(cuts: &[Cut], fps: f64) -> Vec<usize> {
         .collect()
 }
 
-pub fn render(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Path>, out: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<PathBuf, Error> {
-    crate::edit::hardware_or_not(|| render_once(tools, scene, spec, fonts, out, cancel, progress))
+/// Everything that says how the finished video looks, as text. Two exports with the same text can
+/// use each other's parts.
+fn identity(scene: &Scene, spec: &RenderSpec) -> String {
+    use std::fmt::Write as _;
+    // notes are only for the eye; colour tables have another name every time
+    let plain = RenderSpec { cuts: spec.cuts.iter().map(|c| Cut { note: None, fx: vec![], ..c.clone() }).collect(), luts: vec![], overs: spec.overs.iter().map(|o| Over { lut: None, ..o.clone() }).collect(), ..spec.clone() };
+    let mut s = format!("{plain:?}");
+    let mut tables: BTreeMap<&str, u64> = BTreeMap::new();
+    for l in spec.luts.iter().map(|l| l.as_deref()).chain(spec.overs.iter().map(|o| o.lut.as_deref())) {
+        let n = l.map(|l| *tables.entry(l).or_insert_with(|| {
+            use std::hash::{Hash, Hasher};
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            std::fs::read(l).unwrap_or_default().hash(&mut h);
+            h.finish()
+        }));
+        let _ = write!(s, " {n:?}");
+    }
+    for p in scene.sources.iter().map(|x| x.path.as_str()).chain(spec.overs.iter().map(|o| o.path.as_str())).chain(spec.tracks.iter().map(|t| t.path.as_str())) {
+        let m = std::fs::metadata(p).ok();
+        let _ = write!(s, " {p} {:?} {:?}", m.as_ref().map(|m| m.len()), m.and_then(|m| m.modified().ok()));
+    }
+    for x in &scene.sources {
+        let _ = write!(s, " {:?} {} {} {} {}", x.camera, x.start, x.rate, x.from, x.to);
+    }
+    s
 }
 
-fn render_once(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Path>, out: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<PathBuf, Error> {
+pub fn render(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Path>, out: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(f32)) -> Result<PathBuf, Error> {
     if spec.cuts.is_empty() {
         return Err(Error::Other("There is nothing to export: every part was removed.".into()));
     }
@@ -1265,18 +1294,27 @@ fn render_once(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&P
     let nf = frames(&spec.cuts, fps);
     let total = nf.iter().sum::<usize>() as f64 / fps;
 
-    static N: AtomicU64 = AtomicU64::new(0);
-    // beside the result, not on a small system disk
     let parent = out.parent().filter(|p| !p.as_os_str().is_empty()).map(Path::to_path_buf).unwrap_or(std::env::current_dir()?);
-    std::fs::create_dir_all(&parent)?;
-    let work = parent.join(format!(".joshgrade-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-    std::fs::create_dir_all(&work)?;
-    let r = pieces(tools, scene, spec, fonts, out, cancel, progress, &work, (w, h), (fps, &fps_s), &nf, total);
-    let _ = std::fs::remove_dir_all(&work);
-    if r.is_err() {
+    let d = spec.deliver.clone().unwrap_or(Deliver { kbps: if spec.draft { 128 } else { 256 }, ..Default::default() });
+    let mut enc = if spec.draft {
+        Encoder::with(tools, ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-pix_fmt", "yuv420p"].map(String::from).to_vec())
+    } else if d.sound_only() {
+        Encoder::with(tools, vec![])
+    } else {
+        Encoder::new(tools, &d, (w, h), fps)
+    };
+    let mut work = Work::open(&parent, &format!("{} {fps_s} {w}x{h}", identity(scene, spec)))?;
+    let r = pieces(tools, scene, spec, &d, &mut enc, fonts, out, cancel, progress, &work, (w, h), (fps, &fps_s), &nf, total);
+    r.map(|_| out.to_path_buf()).map_err(|e| {
         let _ = std::fs::remove_file(out);
-    }
-    r.map(|_| out.to_path_buf())
+        // worth keeping if there is a finished part in it; a quick preview isn't
+        let some = !spec.draft && matches!(e, Error::Other(_) | Error::Io(_)) && std::fs::read_dir(&work.dir).is_ok_and(|r| r.flatten().any(|f| f.file_name().to_string_lossy().starts_with('v') && !f.file_name().to_string_lossy().contains(".half")));
+        if some {
+            work.keep();
+        }
+        let e = if let Error::Io(e) = e { Error::Other(e.to_string()) } else { e };
+        parts::explain(e, out, &scene.sources.iter().map(|s| s.path.as_str()).chain(spec.overs.iter().map(|o| o.path.as_str())).chain(spec.tracks.iter().map(|t| t.path.as_str())).collect::<Vec<_>>(), some)
+    })
 }
 
 /// One picture source for a piece of the video, with everything that is done to it.
@@ -1292,7 +1330,7 @@ struct Shown<'a> {
 
 fn shown<'a>(scene: &'a Scene, i: usize, t: f64, c: &'a Cut, lut: Option<&'a str>) -> Shown<'a> {
     let s = &scene.sources[i];
-    Shown { path: &s.path, at: s.at(t), rate: s.rate, end: s.info.duration, focus: c.focus.unwrap_or(0.5), ops: &c.ops, lut }
+    Shown { path: if s.info.has_video { &s.path } else { "" }, at: s.at(t), rate: s.rate, end: s.info.duration, focus: c.focus.unwrap_or(0.5), ops: &c.ops, lut }
 }
 
 impl<'a> Shown<'a> {
@@ -1325,8 +1363,11 @@ impl<'a> Shown<'a> {
             format!("{},loop=-1:1:0,setpts=N/({fps_s})/TB,fps={fps_s},trim=duration={:.4}", size(tools)?, secs + 0.5)
         } else {
             // past the end of a file its last picture is held
-            let from = if self.end > 0.3 { self.at.min(self.end - 0.2) } else { self.at }.max(0.0);
-            cmd.args(["-ss", &format!("{from:.4}"), "-t", &format!("{:.4}", (secs + 0.5) * self.rate)]).arg("-i").arg(std::path::absolute(self.path)?);
+            let from = if self.end > 0.3 { self.at.min(self.end - 0.2) } else { self.at };
+            // a hair early, so that rounding never skips the picture that begins just here: where
+            // two parts of one shot meet, every picture comes once
+            let from = (from - 0.1 * self.rate / fps).max(0.0);
+            cmd.args(["-ss", &format!("{from:.6}"), "-t", &format!("{:.4}", (secs + 0.5) * self.rate)]).arg("-i").arg(std::path::absolute(self.path)?);
             format!("setpts=(PTS-STARTPTS)/{:.9},fps={fps_s},{},tpad=stop_mode=clone:stop_duration={:.3}", self.rate, size(tools)?, secs + 2.0)
         };
         if let Some(l) = self.lut {
@@ -1334,14 +1375,14 @@ impl<'a> Shown<'a> {
             f.push_str(&tone::lut(l));
         }
         let mut g = format!("[{i}:v:0]{f}[{out}a];");
-        let _ = fps;
         g.push_str(&fx::graph(self.ops, (w, h), at, work, tag, &format!("{out}a"), out)?);
         Ok(g)
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-fn pieces(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Path>, out: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(f32), work: &Path, (w, h): (u32, u32), (fps, fps_s): (f64, &str), nf: &[usize], total: f64) -> Result<(), Error> {
+fn pieces(tools: &Tools, scene: &Scene, spec: &RenderSpec, d: &Deliver, enc: &mut Encoder, fonts: Option<&Path>, out: &Path, cancel: &AtomicBool, progress: &mut dyn FnMut(f32), kept: &Work, (w, h): (u32, u32), (fps, fps_s): (f64, &str), nf: &[usize], total: f64) -> Result<(), Error> {
+    let work = &kept.dir;
     let fd = match fonts {
         Some(p) => p.to_path_buf(),
         None => {
@@ -1349,11 +1390,9 @@ fn pieces(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Path>,
             work.to_path_buf()
         }
     };
-    let d = spec.deliver.clone().unwrap_or(Deliver { kbps: if spec.draft { 128 } else { 256 }, ..Default::default() });
     let (picture, sound) = (!d.sound_only(), d.has_sound());
     // the picture is most of the work, unless there is none
     let share = match (picture, sound) { (true, true) => 0.93, (true, false) => 0.99, _ => 0.0 };
-    let codec: Vec<String> = if spec.draft { ["-c:v", "libx264", "-preset", "ultrafast", "-crf", "26", "-pix_fmt", "yuv420p"].map(String::from).to_vec() } else if picture { picture_args(tools, &d, w, h, fps) } else { vec![] };
     let kind = if d.prores() { "mov" } else { "mp4" };
     // one caption file for the whole video: each shot is drawn at its real time, so a caption
     // carries on through a change of camera instead of starting again
@@ -1386,7 +1425,16 @@ fn pieces(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Path>,
                     take = e - done;
                 }
             }
+            // long shots in short parts: if something goes wrong only one of them is made again
+            take = take.min((parts::LONGEST * fps).round().max(1.0) as usize);
             let name = format!("v{k}_{part}.{kind}");
+            if kept.has(&name) {
+                // made before this export was cut off
+                progress((done + take) as f32 / all as f32 * share);
+                list.push_str(&format!("file '{name}'\n"));
+                (done, left, t, part) = (done + take, left - take, t + take as f64 / fps, part + 1);
+                continue;
+            }
             let mut cmd = tools.ffmpeg_cmd();
             cmd.arg("-y");
             let secs = take as f64 / fps;
@@ -1429,11 +1477,15 @@ fn pieces(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Path>,
             }
             vf.push(format!("format=yuv420p,{}", tone::TAG));
             g.push_str(&format!("[pic]{}[out]", vf.join(",")));
-            cmd.current_dir(work).args(["-filter_complex", &g, "-map", "[out]", "-an", "-sn", "-dn", "-frames:v", &take.to_string()]).args(&codec);
+            cmd.current_dir(work).args(["-filter_complex", &g, "-map", "[out]", "-an", "-sn", "-dn", "-frames:v", &take.to_string()]);
             // every piece encoded the same way, so they join without re-encoding
-            cmd.args(["-bf", "0", "-video_track_timescale", "90000"]).args(tone::LABEL).arg(&name);
+            let half = format!("{name}.half.{kind}");
+            let tail: Vec<String> = ["-bf", "0", "-video_track_timescale", "90000"].into_iter().chain(tone::LABEL).chain([half.as_str()]).map(String::from).collect();
             let base = done as f32 / all as f32;
-            run_with_progress(cmd, take as f64 / fps, cancel, &mut |p| progress((base + p * take as f32 / all as f32) * share))?;
+            enc.run(&cmd, &tail, take as f64 / fps, cancel, &mut |p| progress((base + p * take as f32 / all as f32) * share))?;
+            // only a finished part has its real name
+            std::fs::rename(work.join(&half), work.join(&name))?;
+            kept.encoder(enc.args())?;
             list.push_str(&format!("file '{name}'\n"));
             done += take;
             left -= take;
@@ -1472,13 +1524,14 @@ fn pieces(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Path>,
             }
         };
         cmd.current_dir(work).args(["-vn", "-sn", "-dn", "-map", "0:a:0", "-af", &af, "-ar", "48000", "-ac", "2", "-c:a", "pcm_s16le"]).arg(format!("a{k}.wav"));
-        ffmpeg::run(cmd, "Preparing the sound")?;
+        parts::again(cancel, || ffmpeg::run(ffmpeg::same(&cmd), "Preparing the sound"))?;
         alist.push_str(&format!("file 'a{k}.wav'\n"));
         progress(share + (0.97 - share) * if picture { 1.0 } else { 0.6 } * (k + 1) as f32 / snd.len() as f32);
     }
     std::fs::write(work.join("a.txt"), alist)?;
     // ---- join
-    let out_abs = if out.is_absolute() { out.to_path_buf() } else { std::env::current_dir()?.join(out) };
+    // it gets its name when it is finished: if the app is closed now, no broken video is left
+    let done = format!("done.{}", d.ext());
     let mut cmd = tools.ffmpeg_cmd();
     cmd.current_dir(work).arg("-y");
     if picture {
@@ -1492,13 +1545,13 @@ fn pieces(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Path>,
         // the shots' own volume and fades come after levelling, or levelling would undo them
         let shots: Vec<(f64, f64, &[Op])> = spec.cuts.iter().zip(nf).zip(&starts).map(|((c, n), s)| (*s as f64 / fps, *n as f64 / fps, &c.ops[..])).collect();
         let (one, two) = spec.levels.unwrap_or((1.0, 1.0));
-        let mut main = d.loudness();
+        let mut main = d.loudness(total);
         for v in [fx::volume(&shots), fx::volumes(&[(0.0, total, one)])].into_iter().flatten() {
             main.push(',');
             main.push_str(&v);
         }
         // music sits a little under the voice, whatever the voice is levelled to
-        let even = d.level.map(|l| format!("loudnorm=I={:.1}:TP=-2:LRA=11,aresample=48000,", l - 4.0)).unwrap_or_default();
+        let even = |secs| d.level.map(|l| crate::deliver::even(&format!("I={:.1}:TP=-2:LRA=11", l - 4.0), secs) + ",aresample=48000,").unwrap_or_default();
         let more: Vec<Track> = spec.tracks.iter().map(|t| Track { vol: t.vol * two, ..t.clone() }).filter(|t| t.vol > 0.0).chain(spec.overs.iter().filter(|o| o.vol > 0.0 && o.info.has_audio).map(|o| Track { path: o.path.clone(), info: o.info.clone(), from: o.from, start: o.start, len: o.len, vol: o.vol, fade_in: 0.05, fade_out: 0.05, duck: false })).filter(|t| t.start < total - 0.05).collect();
         if more.is_empty() {
             cmd.args(["-map", &format!("{first}:a:0"), "-af", &main]);
@@ -1510,7 +1563,7 @@ fn pieces(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Path>,
             for (i, t) in more.iter().enumerate() {
                 let len = t.len.min(total - t.start).min((t.info.duration - t.from).max(0.05));
                 cmd.args(["-ss", &format!("{:.4}", t.from), "-t", &format!("{:.4}", len + 0.2)]).arg("-i").arg(std::path::absolute(&t.path)?);
-                let mut f = format!("[{}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,{even}atrim=duration={len:.4},volume={:.4}", i + first + 1, t.vol.clamp(0.0, 4.0));
+                let mut f = format!("[{}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,apad=whole_dur={len:.4},{}atrim=duration={len:.4},volume={:.4}", i + first + 1, even(len), t.vol.clamp(0.0, 4.0));
                 if t.fade_in > 0.0 {
                     f.push_str(&format!(",afade=t=in:d={:.3}", t.fade_in.min(len)));
                 }
@@ -1532,18 +1585,25 @@ fn pieces(tools: &Tools, scene: &Scene, spec: &RenderSpec, fonts: Option<&Path>,
         cmd.args(d.sound_args());
     }
     if picture {
-        cmd.args(["-map", "0:v:0", "-c:v", "copy"]);
-        if d.hevc() {
-            cmd.args(["-tag:v", "hvc1"]);
+        cmd.args(["-map", "0:v:0"]);
+        if kept.mixed() {
+            // the chip gave up on the way: parts of two encoders only play well as one encoding
+            cmd.args(enc.args()).args(tone::LABEL);
+        } else {
+            cmd.args(["-c:v", "copy"]);
+            if d.hevc() {
+                cmd.args(["-tag:v", "hvc1"]);
+            }
         }
     }
     cmd.args(["-t", &format!("{total:.4}")]);
     if matches!(d.ext(), "mp4" | "mov" | "m4a") {
         cmd.args(["-movflags", "+faststart"]);
     }
-    cmd.arg(&out_abs);
+    cmd.arg(&done);
     let from = if picture { share + (0.97 - share).max(0.0) * sound as u8 as f32 } else { 0.6 };
-    run_with_progress(cmd, total, cancel, &mut |p| progress(from + (1.0 - from) * p))
+    parts::again(cancel, || run_with_progress(ffmpeg::same(&cmd), total, cancel, &mut |p| progress(from + (1.0 - from) * p)))?;
+    Ok(std::fs::rename(work.join(&done), out)?)
 }
 
 /// The clip that decides the size and speed of the finished timeline.

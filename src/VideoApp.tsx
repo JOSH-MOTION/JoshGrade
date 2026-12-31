@@ -16,6 +16,7 @@ import { TrailerTab } from "./TrailerTab";
 import { PreviewNote, usePlayer, usePreviewSource } from "./preview";
 import { PlaceLayer } from "./Place";
 import { CaptionOverlay } from "./CaptionOverlay";
+import { useFilmed } from "./Filmed";
 import { AutoCutTab, Opened, Scene, lastOpen } from "./AutoCutTab";
 import { saved, soon, useKept } from "./work";
 
@@ -151,10 +152,11 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
   const [lines, setLines] = useState(was?.cap?.lines ?? 0); // 0 = template default
   const [wordsAt, setWordsAt] = useState(was?.cap?.wordsAt ?? 0); // 0 = template default
   const burning: string | null = null;
+  const filmed = useFilmed();
   useKept("video", {
-    tab, cutOpen: !!cutScene, trailerItems, sync: { clips, recs, report, selectedClip, keepCam, fixDrift },
+    filmed, tab, cutOpen: !!cutScene, trailerItems, sync: { clips, recs, report, selectedClip, keepCam, fixDrift },
     cap: { items: capItems, sel: capSel, model, language, translate, tplId, scale, position, lines, wordsAt },
-  }, [tab, !!cutScene, trailerItems, clips, recs, report, selectedClip, keepCam, fixDrift, capItems, capSel, model, language, translate, tplId, scale, position, lines, wordsAt]);
+  }, [filmed, tab, !!cutScene, trailerItems, clips, recs, report, selectedClip, keepCam, fixDrift, capItems, capSel, model, language, translate, tplId, scale, position, lines, wordsAt]);
   const [activeCue, setActiveCue] = useState(-1);
   const videoRef = useRef<HTMLVideoElement & HTMLAudioElement>(null);
   const playerRef = useRef<HTMLDivElement>(null);

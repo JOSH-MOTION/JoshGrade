@@ -219,26 +219,39 @@ pub fn sound(ops: &[Op]) -> String {
     s
 }
 
+/// Many parts of a sum or a product as one expression that is not deep: newer ffmpegs refuse a
+/// long row of them (about a hundred).
+fn joined(parts: &[String], sign: char) -> String {
+    match parts {
+        [] => if sign == '*' { "1" } else { "0" }.into(),
+        [one] => one.clone(),
+        _ => {
+            let (a, b) = parts.split_at(parts.len() / 2);
+            format!("({}{sign}{})", joined(a, sign), joined(b, sign))
+        }
+    }
+}
+
 /// Keeps sound that was made louder from breaking up.
 const CEILING: &str = "alimiter=limit=0.89:level=0:latency=1";
 
 /// Volume and fades of the shots, over the finished (levelled) sound. None = nothing to do.
 pub fn volume(shots: &[(f64, f64, &[Op])]) -> Option<String> {
     let loud: Vec<(f64, f64, f64)> = shots.iter().map(|(a, len, ops)| (*a, *len, find(ops, "vol").map_or(1.0, |o| o.n(0, 1.0)))).collect();
-    let mut e = String::new();
+    let mut e: Vec<String> = Vec::new();
     for (a, len, ops) in shots {
         let b = a + len;
         if let Some(o) = find(ops, "afade") {
             let (i, u) = (o.n(0, 0.0).min(*len), o.n(1, 0.0).min(*len));
             if i > 0.0 {
-                let _ = write!(e, "*(1-gte(t,{a:.4})*lt(t,{:.4})*(1-(t-{a:.4})/{i:.4}))", a + i);
+                e.push(format!("(1-gte(t,{a:.4})*lt(t,{:.4})*(1-(t-{a:.4})/{i:.4}))", a + i));
             }
             if u > 0.0 {
-                let _ = write!(e, "*(1-gte(t,{:.4})*lt(t,{b:.4})*((t-{:.4})/{u:.4}))", b - u, b - u);
+                e.push(format!("(1-gte(t,{:.4})*lt(t,{b:.4})*((t-{:.4})/{u:.4}))", b - u, b - u));
             }
         }
     }
-    let fades = (!e.is_empty()).then(|| format!("asetnsamples=n=480:p=0,volume=eval=frame:volume='1{e}'"));
+    let fades = (!e.is_empty()).then(|| format!("asetnsamples=n=480:p=0,volume=eval=frame:volume='{}'", joined(&e, '*')));
     match (volumes(&loud), fades) {
         (Some(v), Some(f)) => Some(format!("{f},{v}")),
         (None, Some(f)) => Some(format!("{f},{CEILING}")),
@@ -264,8 +277,8 @@ pub fn volumes(loud: &[(f64, f64, f64)]) -> Option<String> {
         return Some(format!("volume={:.4},{CEILING}", v[0].2));
     }
     // (sums, not products: every stretch adds what it differs from 1)
-    let e: String = v.iter().filter(|x| (x.2 - 1.0).abs() >= 1e-3).map(|(a, b, g)| format!("+gte(t,{a:.4})*lt(t,{b:.4})*({:.4})", g - 1.0)).collect();
-    Some(format!("asetnsamples=n=480:p=0,volume=eval=frame:volume='1{e}',{CEILING}"))
+    let e: Vec<String> = v.iter().filter(|x| (x.2 - 1.0).abs() >= 1e-3).map(|(a, b, g)| format!("gte(t,{a:.4})*lt(t,{b:.4})*({:.4})", g - 1.0)).collect();
+    Some(format!("asetnsamples=n=480:p=0,volume=eval=frame:volume='1+{}',{CEILING}", joined(&e, '+')))
 }
 
 /// The ffmpeg name of a transition the app offers.
