@@ -1,5 +1,5 @@
 """Check the editor asks for quick (draft) renders while a slider moves and a full one after."""
-import time, sys
+import os, sys, tempfile, time
 from playwright.sync_api import sync_playwright
 
 MOCK = r"""
@@ -55,7 +55,7 @@ with sync_playwright() as p:
     print("calls:", " ".join(calls))
     print("drafts", calls.count("draft"), "full", calls.count("full"), "last", calls[-1] if calls else None)
     print("errors", errs)
-    pg.screenshot(path="/home/claude/synctest/ui_draft.png")
+    pg.screenshot(path=os.path.join(os.environ.get("OUT", tempfile.gettempdir()), "ui_draft.png"))
     b.close()
     ok = calls and calls[-1] == "full" and calls.count("draft") >= 3 and not errs
     sys.exit(0 if ok else 1)

@@ -63,10 +63,10 @@ jobs:
         run: |
           (npx vite preview --port 4173 > /dev/null 2>&1 &)
           python3 tools/synctest/mk_ci_media.py /tmp/media
-          export CLIP=/tmp/media/clip.mp4 BROLL=/tmp/media/broll.mp4 WORDS=/tmp/media/words.json OUT=/tmp/out
+          export CLIP=/tmp/media/clip.mp4 BROLL=/tmp/media/broll.mp4 WORDS=/tmp/media/words.json OUT=/tmp/out FONTS=$PWD/public/fonts
           export CUT_BIN=$PWD/target/release/examples/multicam TRAILER_BIN=$PWD/target/release/examples/trailer
           mkdir -p $OUT && cd tools/synctest
-          bad=0; for t in ui_draft_test ui_editor_test ui_work_test; do echo "== $t"; python3 $t.py || bad=1; done; exit $bad
+          bad=0; for t in ui_draft_test ui_fix_test ui_editor_test ui_work_test; do echo "== $t"; python3 $t.py || bad=1; done; exit $bad
 
       - name: Keep the pictures if something failed
         if: failure()

@@ -1,5 +1,5 @@
 """Check the editor asks for quick (draft) renders while a slider moves and a full one after."""
-import time, sys
+import os, sys, tempfile, time
 from playwright.sync_api import sync_playwright
 
 MOCK = r"""
@@ -43,7 +43,7 @@ with sync_playwright() as p:
     pg.click('.r-fix'); time.sleep(1.2)
     a = pg.evaluate("window.__LAST__")
     print("after Fix: highlights", a['highlights'], "whites", a['whites'], "errors", errs)
-    pg.screenshot(path="/home/claude/synctest/ui_fix.png")
+    pg.screenshot(path=os.path.join(os.environ.get("OUT", tempfile.gettempdir()), "ui_fix.png"))
     ok = a['highlights'] == -35 and not errs
     b.close()
     sys.exit(0 if ok else 1)

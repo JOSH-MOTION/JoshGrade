@@ -60,11 +60,11 @@ with sync_playwright() as p:
     side("Export"); pg.get_by_role("button", name="Export video…").click(); time.sleep(2); job = SEEN["job_autocut"]; out = OUT + "/ed.mp4"; json.dump(job, open(OUT + "/ed_job.json", "w")); cutrun("json", "render", tmp({"scene": job["scene"], "spec": job["spec"]}), out, FONTS)
     pg.get_by_role("button", name="Make a Premiere folder…").click(); time.sleep(1); prem = SEEN["job_premiere"]; shutil.rmtree(OUT + "/prem", ignore_errors=True); made = cutrun("json", "premiere", tmp({"scene": prem["scene"], "spec": prem["spec"]}), OUT + "/prem"); ok("Premiere folder", all(x in made for x in (".xml", "captions.mov", "names.mov", ".srt")), made)
     from PIL import Image, ImageStat, ImageChops
-    diffs = {}
+    diffs = {}; FPS = eval(subprocess.check_output(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream=r_frame_rate", "-of", "csv=p=0", V + "/sermon.mp4"], text=True).strip().strip(","))
     for t in (4.0, 9.4, 10.6, 14.0, 17.0, 23.3, 27.0):
-        go(t); time.sleep(1.4); u = pg.evaluate("(()=>{const m=document.querySelector('.program .mon-code').innerText.split(':').map(Number);return m[0]*3600+m[1]*60+m[2]+m[3]/50})()"); f = pg.locator(".ac-frame"); f.screenshot(path=OUT + "/_a.png"); A = Image.open(OUT + "/_a.png").convert("RGB"); FF("-ss", f"{u + .001:.3f}", "-i", out, "-frames:v", "1", OUT + "/_b.png"); B = Image.open(OUT + "/_b.png").convert("RGB").resize(A.size); d = ImageChops.difference(A, B); diffs[t] = round(sum(ImageStat.Stat(d).mean) / 3, 1)
+        go(t); time.sleep(1.4); u = pg.evaluate("(()=>{const m=document.querySelector('.program .mon-code').innerText.split(':').map(Number);return m[0]*3600+m[1]*60+m[2]+m[3]/FPS})()".replace("FPS", str(FPS))); f = pg.locator(".ac-frame"); f.screenshot(path=OUT + "/_a.png"); A = Image.open(OUT + "/_a.png").convert("RGB"); FF("-ss", f"{u + .001:.3f}", "-i", out, "-frames:v", "1", OUT + "/_b.png"); B = Image.open(OUT + "/_b.png").convert("RGB").resize(A.size); d = ImageChops.difference(A, B); diffs[t] = round(sum(ImageStat.Stat(d).mean) / 3, 1)
         w = Image.new("RGB", (A.width * 2, A.height)); w.paste(A, (0, 0)); w.paste(B, (A.width, 0)); w.save(f"{OUT}/ed_cmp_{t}.png")
-    ok("screen and export match", max(diffs.values()) < 7, diffs)
+    ok("screen and export match", max(diffs.values()) < 6, diffs)
     time.sleep(1); pg.goto("http://localhost:4173/"); time.sleep(3); ok("all back after a restart", (len(items("picture")), len(items("overs")), len(items("music")), sum(i["fx"] for i in items("picture")), sum(i["into"] for i in items("picture"))) == (4, 1, 1, 2, 2), (len(items("picture")), len(items("overs")), len(items("music")))); shot(5)
     ok("no page errors", not [e for e in errs if "abort" not in e.lower()], errs[:4]); b.close()
 sys.exit(0 if all(checks) else 1)
