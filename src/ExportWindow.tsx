@@ -1,5 +1,6 @@
 import { ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import { open as pickPath } from "@tauri-apps/plugin-dialog";
+import { missingFiles } from "./work";
 import { Choice, extOf, FORMATS, LEVELS, megabytes, mbpsOf, PLAIN, Preset, PRESETS, SIZES, SOUNDS, SPEEDS } from "./deliver";
 
 /** The last choices and the user's own presets belong to the computer, not to one project. */
@@ -74,6 +75,8 @@ export function ExportWindow({ ask, onClose, onExport }: { ask: ExportAsk; onClo
   const [burn, setBurn] = useState(ask.captions?.on ?? false);
   const [srt, setSrt] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [gone, setGone] = useState(false); // the folder isn't there (a drive that was unplugged)
+  useEffect(() => void (dir && missingFiles([dir]).then((m) => setGone(m.length > 0))), [dir]);
   const box = useRef<HTMLDivElement>(null);
   const set = (p: Partial<Choice>) => setC((x) => ({ ...x, ...p }));
   useEffect(() => {
@@ -100,7 +103,7 @@ export function ExportWindow({ ask, onClose, onExport }: { ask: ExportAsk; onClo
   const rateNow = mbpsOf(c, ...sizes[0], fps);
 
   const go = async () => {
-    if (wrong || !name.trim() || !dir || busy) return;
+    if (wrong || !name.trim() || !dir || gone || busy) return;
     setBusy(true);
     write(LAST, { ...read(LAST, {}), [ask.from]: c });
     const ok = await onExport({ choice: c, name: name.trim(), dir, part: whole ? null : [a!, Math.min(b!, ask.length)], burn: !!ask.captions && burn, srt: !!ask.captions && srt });
@@ -126,7 +129,7 @@ export function ExportWindow({ ask, onClose, onExport }: { ask: ExportAsk; onClo
         <div className="xw-body">
           <section>
             <Row label="File name"><div className="xw-name"><input type="text" aria-label="File name" value={name} onChange={(e) => setName(e.target.value)} spellCheck={false} /><b>.{extOf(c)}</b></div></Row>
-            <Row label="Save in"><div className="xw-dir"><span title={dir}><bdi>{dir || "Choose a folder"}</bdi></span><button onClick={async () => { const d = await pickPath({ directory: true, title: "Where should it go?", defaultPath: dir || undefined }); if (typeof d === "string") setDir(d); }}>Change…</button></div></Row>
+            <Row label="Save in"><div className="xw-dir"><span title={dir}><bdi>{dir || "Choose a folder"}</bdi></span><button onClick={async () => { const d = await pickPath({ directory: true, title: "Where should it go?", defaultPath: dir || undefined }); if (typeof d === "string") setDir(d); }}>Change…</button></div>{gone && <p className="warn-text">That folder isn't there any more. Choose another one.</p>}</Row>
             <Row label="Preset">
               <select aria-label="Preset" value={preset} onChange={(e) => { const p = all.find((x) => x.name === e.target.value); if (p) setC({ ...PLAIN, ...p.set, ...(ask.shapes ? {} : { shape: "wide" }) }); }}>
                 {!preset && <option value="">My own settings</option>}
@@ -197,10 +200,10 @@ export function ExportWindow({ ask, onClose, onExport }: { ask: ExportAsk; onClo
         <div className="xw-foot">
           <dl>
             <dt>Your video</dt><dd>{ask.source.w} × {ask.source.h}, {speed(ask.source.fps[0] / Math.max(1, ask.source.fps[1]))}, {clock(ask.length)}</dd>
-            <dt>The export</dt><dd>{picture ? `${sizes.map((s) => s.join(" × ")).join(" and ")}, ${speed(fps)}, ` : ""}{clock(len)}, about {sizeText(mb)}</dd>
+            <dt>The export</dt><dd>{picture ? `${sizes.map((s) => s.join(" × ")).join(" and ")}, ${speed(fps)}, ` : ""}{clock(len)}, {picture && !prores && !(c.mbps > 0) ? "up to about" : "about"} {sizeText(mb)}</dd>
           </dl>
           <button onClick={onClose}>Cancel</button>
-          <button className="primary" disabled={!!wrong || !name.trim() || !dir || busy} onClick={go}>Export</button>
+          <button className="primary" disabled={!!wrong || !name.trim() || !dir || gone || busy} onClick={go}>Export</button>
         </div>
       </div>
     </div>

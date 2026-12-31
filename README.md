@@ -134,6 +134,10 @@ Each piece of work can be a project: one `.joshgrade` file with the timeline, ca
 - An orange dot beside the name means there are changes that aren't saved in the project. Before another project opens, JoshGrade asks: *Save*, *Don't save* or *Cancel*. After *Don't save* a copy is still kept under *File › Left without saving* (the last 10 are kept).
 - Closing the app needs no saving: it opens again exactly where you were.
 
+### When photos or videos were moved
+
+A project says where its files are; it doesn't hold copies. If some aren't there any more, a line at the bottom says so. JoshGrade looks beside the project and on the drives that are plugged in by itself; otherwise press **Find them…** and choose the folder or drive they are on now (folders inside are searched too), or one file by hand. Camera names repeat (C0001.MP4), so the folders above a file or its size must agree; when they don't, it asks. Every edit, cut and caption stays. *File › Find missing files…* checks at any time.
+
 ## Video: Timeline
 
 **Video › Timeline** is the full editor: open one video, or a synced timeline (XML) with several cameras.
@@ -143,7 +147,8 @@ Each piece of work can be a project: one `.joshgrade` file with the timeline, ca
 - **Effects** (beside Project): transitions, colour, movement, blur and texture, frame and fades, sound. Drag one onto a clip, or choose a clip and double-click the effect. *Copy* and *Use on all* carry them to other clips.
 - **Timeline**: names, captions, a picture layer, the video or cameras, sound and music. Drag a clip to move it, pull its edges, split with the cutting tool. The eye and speaker switch a track off.
 - **Auto cut** (under Cut) takes out covered lenses, lost focus, bumps, empty shots and long silences, and switches between synced cameras. Everything it takes out can be put back.
-- **Export**: the finished video (wide, and tall following the face), or **Make a Premiere folder**: a timeline to import, with the clips, music, names and captions already in place. Effects, transitions and auto colour are not carried over to Premiere; export the video if you need those.
+- **Volume**: click the sound of a clip on A1 and pull its line up or down (hold Shift for small steps), use the slider above the timeline, or press **[** and **]** for one decibel. *Same on all clips* copies it to every clip. The whole of A1 and A2 have their own volume under *Sound*. You hear it at once; when something is above 100% the rest is played lower, so the balance is right.
+- **Export… (Cmd/Ctrl+E)**: see *Export* below. Or **Make a Premiere folder**: a timeline to import, with the clips, music, names and captions already in place. Effects, transitions and auto colour are not carried over to Premiere; export the video if you need those.
 
 Keys: Space or J K L play, V choose, C cut, S split, M marker, I O mark in Source, `,` insert, `.` lay over, arrows one frame, Home and End, Delete, Cmd+Z undo, Cmd+S save, `` ` `` only the picture.
 
@@ -159,11 +164,23 @@ Sharpen, grain, telephone, echo and music that goes down under speech are only i
 - **Remove pauses**: finds the quiet gaps between words and takes them out, leaving a little breath so speech doesn't sound chopped. You can set the sensitivity and the shortest pause to cut.
 - **Join**: add several clips and they become one video in list order (↑ ↓ to reorder). Different sizes are fitted to the first clip's frame.
 - **Grade**: your photo looks work on video too. One grade is worked out from frames across all the clips, so every shot matches, and the paused frame shows it live.
-- **Export**: one MP4 (hardware H.264 on Mac). Cuts get tiny audio fades, so they never click.
+- **Volume** for each clip, or the same on all of them.
+- **Export… (Cmd/Ctrl+E)**: see below. Cuts get tiny audio fades, so they never click.
+
+## Export
+
+Timeline and Edit open the same window. Choose a preset (YouTube, Reels and TikTok, WhatsApp, ProRes, sound only) or set it yourself, and save your own presets.
+
+- **What**: video and sound, video only, or **sound only** (MP3, M4A, WAV, FLAC). Everything, or only a part of it.
+- **Picture**: H.264, H.265, ProRes 422 or 422 HQ; wide, tall (follows the face) or both; the size and frame rate of your video or others; High, Medium, Small or a bitrate you choose; fast with the video chip, or slower on the processor for the best picture. ProRes holds more colour than the 8 bits JoshGrade works in, so it avoids another loss but adds no colour.
+- **Sound**: loudness for online (−14 LUFS), podcasts (−16), TV (−23), or left as it was recorded; bitrate or bits, channels and sample rate.
+- **Captions** in the picture, and as a text file (SRT).
+
+It shows about how big the file will be. A name that is taken gets a number; nothing is written over.
 
 ## Background jobs
 
-Exports run in the background: saving synced videos, burning captions and edit exports. **Jobs** (bottom left) shows each one's progress, lets you stop it (nothing half-finished is left behind) and opens the result. The computer's video chip does the encoding when it has one that works (Apple, NVIDIA, AMD, Intel); otherwise the processor does. You can run several at once and keep grading photos while they run.
+Exports run in the background: saving synced videos, burning captions and edit exports. **Jobs** (bottom left) shows the percentage and the time left of each, lets you stop it (nothing half-finished is left behind) and opens the result. The computer's video chip does the encoding when it has one that works (Apple, NVIDIA, AMD, Intel); otherwise the processor does. You can run several at once and keep grading photos while they run.
 
 ## Install
 

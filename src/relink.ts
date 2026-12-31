@@ -40,7 +40,10 @@ export function mediaPaths(): string[] {
 }
 
 /** The same work with other places in it: names as well as values. */
-export function moved(to: Map<string, string>): Json {
+export function moved(files: Map<string, string>): Json {
+  // the folders they were in as well: that is where exports are offered to go
+  const dir = (p: string) => p.slice(0, Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")));
+  const to = new Map([...[...files].reverse().map(([a, b]) => [dir(a), dir(b)] as [string, string]), ...files]);
   const go = (x: unknown): unknown =>
     typeof x === "string" ? (to.get(x) ?? x)
     : Array.isArray(x) ? x.map(go)
