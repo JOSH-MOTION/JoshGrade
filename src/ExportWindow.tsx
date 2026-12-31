@@ -183,7 +183,7 @@ export function ExportWindow({ ask, onClose, onExport }: { ask: ExportAsk; onClo
               <>
                 <h4>Sound</h4>
                 {!picture && <Row label="Format"><Pick label="Sound format" v={c.sound} set={(s) => set({ sound: s })} list={SOUNDS.map((f) => [f.id, f.name] as [Choice["sound"], string])} /></Row>}
-                <Row label="Loudness"><Pick label="Loudness" v={String(c.level)} set={(l) => set({ level: l === "null" ? null : +l })} list={LEVELS.map(([l, n]) => [String(l), l === null ? n : `${n} (${String(l).replace("-", "−")} LUFS)`] as [string, string])} /></Row>
+                <Row label="Loudness"><Pick label="Loudness" v={String(c.level)} set={(l) => set({ level: l === "null" ? null : +l })} list={LEVELS.map(([l, n]) => [String(l), n] as [string, string])} /></Row>
                 {["mp4", "mp3", "m4a"].includes(extOf(c)) ? (
                   <Row label="Quality"><Pick label="Sound quality" v={c.kbps} set={(kbps) => set({ kbps })} list={[[128, "128 kbps"], [192, "192 kbps"], [256, "256 kbps"], [320, "320 kbps"]]} /></Row>
                 ) : (

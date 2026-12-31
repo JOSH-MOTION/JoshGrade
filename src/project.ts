@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open as pickFile, save as pickPlace } from "@tauri-apps/plugin-dialog";
 import { useSyncExternalStore } from "react";
 import { KEY as CAPTIONS, put } from "./keep";
+import { check as checkMedia, mediaPaths, moved } from "./relink";
 import { freeze, held, onWritten, parts, saveNow, saved } from "./work";
 
 /**
@@ -9,7 +10,7 @@ import { freeze, held, onWritten, parts, saveNow, saved } from "./work";
  * crash loses nothing. A project is that work under a name, in a file of its own, saved when you
  * say so. Opening one puts its parts in place of the present ones and draws the app again.
  */
-type State = { path: string | null; name: string; /** What each part was when last saved. */ clean: Record<string, string> };
+type State = { path: string | null; name: string; /** What each part was when last saved. */ clean: Record<string, string>; /** How big each file was when it was last seen, to know it again. */ sizes?: Record<string, number> };
 export type Entry = { path: string; name: string; when: number; aside: boolean };
 type Json = Record<string, unknown>;
 
@@ -122,7 +123,7 @@ let touched = false;
 /** Once, after the kept work was read and before the app is drawn. */
 export async function startProject() {
   const s = saved<State>("project");
-  if (s) state = { path: s.path ?? null, name: s.name ?? "", clean: s.clean ?? {} };
+  if (s) state = { path: s.path ?? null, name: s.name ?? "", clean: s.clean ?? {}, sizes: s.sizes ?? {} };
   parts().photos = photoPart(await invoke<string | null>("catalog_load").catch(() => null));
   dirty();
   for (const e of ["pointerdown", "keydown", "drop"]) window.addEventListener(e, () => (touched = true), { capture: true, once: true });
@@ -166,9 +167,35 @@ const recent = () => read<string[]>(localStorage.getItem(RECENT)) ?? [];
 const remember = (path: string) => put(RECENT, JSON.stringify([path, ...recent().filter((p) => p !== path)].slice(0, 20)));
 export const listProjects = () => invoke<Entry[]>("project_list", { recent: recent() }).then((l) => l ?? []).catch(() => [] as Entry[]);
 
+/** How big the files are that are there now; those that aren't keep what was known. */
+async function measure() {
+  const all = mediaPaths();
+  const now = (await invoke<Record<string, number>>("media_sizes", { paths: all }).catch(() => null)) ?? {};
+  state.sizes = Object.fromEntries(all.map((p) => [p, now[p] ?? state.sizes?.[p]]).filter((x) => typeof x[1] === "number"));
+}
+/** Which files of this project are missing, and are they somewhere obvious? */
+export async function lookForMedia() {
+  await checkMedia(state.sizes ?? {}, state.path);
+  await measure();
+  await keepState();
+}
+/** The files were found somewhere else: use them from there. */
+export const reconnect = (to: Map<string, string>, without: string[] = []) =>
+  one(async () => {
+    const why = held();
+    if (why) return sayTo({ text: why, bad: true });
+    await saveNow();
+    const next = moved(to);
+    const gone = new Set(without);
+    const ph = next.photos as Photos | undefined;
+    if (ph?.photos) ph.photos = ph.photos.filter((p) => !gone.has(p));
+    const n = to.size;
+    await change(next, { path: state.path, name: state.name }, { unsaved: false, clean: "as it was", note: n ? `Reconnected ${n} file${n > 1 ? "s" : ""}` : "Taken out" });
+  });
+
 const whole = () =>
   JSON.stringify({
-    app: "JoshGrade", v: 1, saved: new Date().toISOString(),
+    app: "JoshGrade", v: 1, saved: new Date().toISOString(), sizes: state.sizes ?? {},
     parts: Object.fromEntries(["place", ...KEYS].map((k) => [k, read(partOf(k))]).filter(([, v]) => v != null)),
   });
 
@@ -176,13 +203,14 @@ async function writeTo(path: string): Promise<boolean> {
   const why = await saveNow();
   if (why) return sayTo({ text: `Couldn't save: ${why}`, bad: true }), false;
   const clean = allMarks();
+  await measure();
   try {
     await invoke("project_write", { path, json: whole() });
   } catch (e) {
     sayTo({ text: `${e}. Use File, Save as to put it somewhere else.`, bad: true });
     return false;
   }
-  state = { path, name: stem(path), clean };
+  state = { path, name: stem(path), clean, sizes: state.sizes };
   remember(path);
   await keepState();
   dirty();
@@ -226,7 +254,7 @@ const one = async (f: () => Promise<void>) => {
 };
 
 /** Put `next` in place of the present work and draw the app again. */
-async function change(next: Record<string, unknown>, to: { path: string | null; name: string }, how: { unsaved: boolean; clean: boolean; note: string }) {
+async function change(next: Record<string, unknown>, to: { path: string | null; name: string }, how: { unsaved: boolean; clean: boolean | "as it was"; note: string; sizes?: Record<string, number> }) {
   await saveNow();
   if (how.unsaved) await invoke("project_aside", { name: guess(), json: whole() });
   // searches and analyses of the old project stop; exports in Jobs go on
@@ -244,9 +272,9 @@ async function change(next: Record<string, unknown>, to: { path: string | null; 
   const caps = (next.captions ?? {}) as Json;
   for (const [k, v] of Object.entries(caps)) if (k.startsWith(CAPTIONS) && v) put(k, JSON.stringify(v));
   const text = Object.fromEntries(["place", "video", "timeline", "edit", "trailer"].filter((k) => next[k] != null).map((k) => [k, JSON.stringify(next[k])]));
-  const clean = how.clean ? Object.fromEntries(KEYS.map((k) => [k, next[k] == null ? "" : mark(meaning(k, JSON.stringify(next[k])))])) : {};
+  const clean = how.clean === "as it was" ? state.clean : how.clean ? Object.fromEntries(KEYS.map((k) => [k, next[k] == null ? "" : mark(meaning(k, JSON.stringify(next[k])))])) : {};
   try {
-    await invoke("project_swap", { parts: { ...text, project: JSON.stringify({ ...to, clean }) } });
+    await invoke("project_swap", { parts: { ...text, project: JSON.stringify({ ...to, clean, sizes: how.sizes ?? {} }) } });
   } catch (e) {
     if (before) await invoke("catalog_save", { json: before }).catch(() => {});
     throw e;
@@ -278,11 +306,11 @@ export const openProject = (from?: string | Entry) =>
       path = p;
       if (path === state.path && !go.unsaved) return sayTo({ text: `“${state.name}” is already open` });
     }
-    const f = JSON.parse(await invoke<string>("project_read", { path })) as { parts: Record<string, unknown> };
+    const f = JSON.parse(await invoke<string>("project_read", { path })) as { parts: Record<string, unknown>; sizes?: Record<string, number> };
     name ||= stem(path);
     if (!aside) remember(path);
     // work that was left unsaved opens as unsaved work, so it can be given a name now
-    await change(f.parts, aside ? { path: null, name } : { path, name }, { unsaved: go.unsaved, clean: !aside, note: `Opened “${name}”` });
+    await change(f.parts, aside ? { path: null, name } : { path, name }, { unsaved: go.unsaved, clean: !aside, note: `Opened “${name}”`, sizes: f.sizes });
   });
 
 /** A project double-clicked in the Finder or Explorer, now or to start the app. */

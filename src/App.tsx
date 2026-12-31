@@ -703,13 +703,8 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
           pendingSel.current = c.selected ?? null;
           away.current = c.photos;
           addPaths(c.photos, true);
-          // photos on a drive that isn't plugged in stay in the project and come back with the drive
-          missingFiles(c.photos).then(async (m) => {
-            const dirs = new Set(m.length ? await missingFiles(m.map(dirName)) : []);
-            away.current = m.filter((p) => dirs.has(dirName(p)));
-            const n = away.current.length;
-            if (n) setToast({ text: `${n} photo${n === 1 ? "" : "s"} can't be reached (${dirName(away.current[0])}). Plug the drive in and open JoshGrade again. Nothing is lost.` });
-          });
+          // photos that can't be reached stay in the project until they are found or taken out (relink.ts)
+          missingFiles(c.photos).then((m) => (away.current = m));
         }
       })
       .catch(() => {})

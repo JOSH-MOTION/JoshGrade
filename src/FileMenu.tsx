@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { keys } from "./keys";
+import { MissingFiles } from "./MissingFiles";
 import { Entry, listProjects, newProject, onAsk, onSay, openAsked, openProject, say, saveProject, saveProjectAs, useProject } from "./project";
 
 function when(ms: number) {
@@ -68,6 +69,7 @@ export function FileMenu() {
           {item("Save as…", saveProjectAs, keys("S", true))}
           <hr />
           {item("Export…", startExport, keys("E"))}
+          {item("Find missing files…", () => window.dispatchEvent(new Event("jg-missing")))}
           <hr />
           <h4>Previous projects</h4>
           {list && !kept.length && <p>Projects you save show up here.</p>}
@@ -134,6 +136,7 @@ export function ProjectDesk() {
           </div>
         </div>
       )}
+      <MissingFiles />
       {note && <div className={`saved-note ${note.bad ? "bad" : ""}`} role="status">{note.text}</div>}
     </>
   );

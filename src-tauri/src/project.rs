@@ -45,11 +45,39 @@ async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Sen
 /// Write next to the file and swap, so a crash or a full disk never leaves half a project.
 fn write_whole(path: &Path, text: &str) -> std::io::Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
-    let r = std::fs::write(&tmp, text).and_then(|_| std::fs::File::open(&tmp)?.sync_all()).and_then(|_| std::fs::rename(&tmp, path));
+    sweep(path, &tmp);
+    let r = std::fs::write(&tmp, text).and_then(|_| std::fs::File::open(&tmp)?.sync_all()).and_then(|_| swap_in(&tmp, path));
     if r.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
     r
+}
+
+/// Windows refuses to replace a file while OneDrive or a virus scanner looks at it: ask again.
+fn swap_in(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    let mut r = std::fs::rename(tmp, path);
+    for wait in [30, 80, 200, 500, 900] {
+        match &r {
+            Err(e) if cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied => std::thread::sleep(std::time::Duration::from_millis(wait)),
+            _ => break,
+        }
+        r = std::fs::rename(tmp, path);
+    }
+    r
+}
+
+/// Remove what a save that was cut off (a crash, no power) left beside this project.
+fn sweep(path: &Path, mine: &Path) {
+    let (Some(d), Some(stem)) = (path.parent(), path.file_stem().map(|s| s.to_string_lossy().into_owned())) else { return };
+    for p in std::fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p != mine) {
+        let name = p.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let half = name.strip_prefix(&stem).and_then(|r| r.strip_prefix('.')).and_then(|r| r.strip_suffix(".tmp"));
+        // (another JoshGrade could be saving it this very moment: only old ones)
+        let old = std::fs::metadata(&p).and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok()).is_some_and(|t| t.as_secs() > 60);
+        if old && half.is_some_and(|h| !h.is_empty() && h.bytes().all(|b| b.is_ascii_digit())) {
+            let _ = std::fs::remove_file(p);
+        }
+    }
 }
 
 /// Where projects go unless another folder is chosen: Documents, "JoshGrade Projects".
@@ -262,6 +290,109 @@ mod tests {
         assert!(with(r#"{"photos":[]}"#).unwrap_err().contains("isn't a JoshGrade project"));
         assert!(read(&d.join("no.joshgrade")).unwrap_err().contains("isn't there"));
         assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// A project file with about `kb` kilobytes of work, numbered so that a mix of two shows.
+    fn body(n: usize, kb: usize) -> String {
+        let words: Vec<String> = (0..kb * 40).map(|i| format!("{{\"w\":\"{n}-{i}\"}}")).collect();
+        format!(r#"{{"app":"JoshGrade","v":1,"parts":{{"first":{n},"words":[{}],"last":{n}}}}}"#, words.join(","))
+    }
+    fn number(text: &str) -> u64 {
+        let v: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(v["parts"]["first"], v["parts"]["last"], "a mix of two saves");
+        v["parts"]["first"].as_u64().unwrap()
+    }
+
+    #[test]
+    fn saving_again_and_again() {
+        let d = dir("often");
+        let f = d.join("Sunday service.joshgrade");
+        write_whole(&f, &body(0, 200)).unwrap();
+        // someone reads it all the time (a backup, Dropbox): it is whole at every moment
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (g, s) = (f.clone(), stop.clone());
+        let reader = std::thread::spawn(move || {
+            let (mut n, mut last) = (0, 0);
+            while !s.load(std::sync::atomic::Ordering::Relaxed) {
+                // (Windows can refuse for the moment of the swap; it never gives half a file)
+                if let Ok(t) = std::fs::read_to_string(&g) {
+                    let k = number(&t);
+                    assert!(k >= last, "went back from {last} to {k}");
+                    (n, last) = (n + 1, k);
+                }
+            }
+            n
+        });
+        for i in 1..=150 {
+            // longer and shorter than the one before
+            write_whole(&f, &body(i, if i % 2 == 0 { 20 } else { 260 })).unwrap();
+            assert_eq!(number(&read(&f).unwrap()), i as u64);
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(reader.join().unwrap() > 10);
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1, "nothing else is left");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Not a test of its own: the program that `a_save_that_is_cut_off` and `no_room_left` start.
+    #[test]
+    fn helper() {
+        let Ok(f) = std::env::var("JG_SAVE_TO") else { return };
+        let f = Path::new(&f);
+        if std::env::var_os("JG_ONCE").is_some() {
+            std::process::exit(if write_whole(f, &body(9, 3000)).is_err() { 7 } else { 0 });
+        }
+        for i in 1.. {
+            write_whole(f, &body(i, 1500)).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_save_that_is_cut_off() {
+        let d = dir("cut");
+        let f = d.join("Wedding.joshgrade");
+        write_whole(&f, &body(0, 1500)).unwrap();
+        let mut moved = 0;
+        for round in 0..25u64 {
+            let mut c = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", "project::tests::helper", "--test-threads=1"]).env("JG_SAVE_TO", &f).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(20 + round * 7));
+            c.kill().unwrap(); // at once, wherever it is
+            c.wait().unwrap();
+            // either the save before or the new one, never half of one
+            moved += number(&read(&f).unwrap()).min(1);
+        }
+        assert!(moved > 5, "the saves were really running");
+        // what was left half written goes with a later save
+        let half: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "tmp")).collect();
+        assert!(!half.is_empty(), "some were cut off in the middle");
+        write_whole(&f, &body(1, 1)).unwrap();
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), half.len() + 1, "not while they could still be somebody's");
+        for h in &half {
+            std::fs::File::options().write(true).open(h).unwrap().set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(600)).unwrap();
+        }
+        std::fs::write(d.join("Wedding.notes.tmp"), "mine").unwrap();
+        write_whole(&f, &body(2, 1)).unwrap();
+        let mut left: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        assert_eq!(left, ["Wedding.joshgrade", "Wedding.notes.tmp"]);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_room_left() {
+        let d = dir("full");
+        let f = d.join("Big.joshgrade");
+        write_whole(&f, &body(3, 10)).unwrap();
+        // no file may grow past 512 kB here, as if the disk were full
+        let me = std::env::current_exe().unwrap();
+        let s = std::process::Command::new("sh").args(["-c", "ulimit -f 1024; trap '' XFSZ; exec \"$0\" --exact project::tests::helper --test-threads=1"]).arg(me).env("JG_SAVE_TO", &f).env("JG_ONCE", "1").stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().unwrap();
+        assert_eq!(s.code(), Some(7), "the save must say that it failed");
+        assert_eq!(number(&read(&f).unwrap()), 3, "and the one before is still there");
+        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 1);
+        // a folder that is gone, too
+        assert!(write_whole(&d.join("gone/Big.joshgrade"), "{}").is_err());
         std::fs::remove_dir_all(&d).unwrap();
     }
 }

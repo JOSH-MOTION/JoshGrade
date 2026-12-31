@@ -62,10 +62,6 @@ export function EditTab({ items, setItems, toast, visible }: { items: EditItem[]
   const videoRef = useRef<HTMLVideoElement>(null);
   const [voice, setVoice] = useState(() => saved<Kept>("edit")?.voice ?? false);
   useKept("edit", { clips, sel, grade, voice, pauseOpts }, [clips, sel, grade, voice, pauseOpts]);
-  useEffect(() => {
-    missingFiles(clips.map((c) => c.path)).then((m) => m.length && toast(`${baseName(m[0])} can't be reached. Plug in its drive. Your edit is kept.`));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
 
   // new files from the toolbar / drops -> clips
   useEffect(() => {

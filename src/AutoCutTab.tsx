@@ -16,7 +16,7 @@ import { keys } from "./keys";
 import { thumbsRest } from "./thumbs";
 import { CaptionTools, useCaptions } from "./useCaptions";
 import { Cue, Word } from "./captionEdit";
-import { missingFiles, saveNow, saved, useKept } from "./work";
+import { saveNow, saved, useKept } from "./work";
 import { Lower, LowerList, LowerView, plainLower } from "./Lowers";
 
 type Source = { path: string; info: MediaInfo; camera: number | null; start: number; rate: number; from: number; to: number; /** Put in by hand, not part of the shoot. */ added?: boolean };
@@ -322,12 +322,6 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
     setT(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scene]);
-  useEffect(() => {
-    const k = begun.k;
-    if (k) missingFiles([...k.open.scene.sources, ...(k.overs ?? []), ...(k.tracks ?? []), ...(k.bin ?? [])].map((s) => s.path)).then((m) => m.length && toast(`${baseName(m[0])}${m.length > 1 ? ` and ${m.length - 1} more` : ""} can't be reached. Plug in the drive and open the Timeline again. Your work is kept.`));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
   // ---------- making the cut
   const make = async () => {
     if (!scene) return;

@@ -12,6 +12,7 @@ pub mod landmarks;
 pub mod lower;
 pub mod multicam;
 pub mod proxy;
+pub mod relink;
 pub mod sync;
 pub mod templates;
 pub mod tone;

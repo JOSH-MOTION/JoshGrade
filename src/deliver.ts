@@ -21,7 +21,7 @@ export const SOUNDS = [
 ] as const;
 export const SIZES = [[2160, "4K"], [1440, "2K"], [1080, "Full HD"], [720, "HD"], [480, "Small"]] as const;
 export const SPEEDS: [string, [number, number]][] = [["23.976", [24000, 1001]], ["24", [24, 1]], ["25", [25, 1]], ["29.97", [30000, 1001]], ["30", [30, 1]], ["50", [50, 1]], ["59.94", [60000, 1001]], ["60", [60, 1]]];
-export const LEVELS: [number | null, string][] = [[-14, "Online: YouTube, Facebook, TikTok"], [-16, "Podcast"], [-23, "TV and radio"], [null, "Leave as it was recorded"]];
+export const LEVELS: [number | null, string][] = [[-14, "For online, −14 LUFS"], [-16, "For podcasts, −16 LUFS"], [-23, "For TV and radio, −23 LUFS"], [null, "Leave as it was recorded"]];
 
 export const PLAIN: Choice = { format: "h264", audio: true, short: 0, fps: [0, 0], quality: "high", mbps: 0, chip: true, rate: 48000, channels: 2, kbps: 256, bits: 24, level: -14, shape: "wide", what: "both", sound: "mp3" };
 export type Preset = { name: string; set: Partial<Choice> };

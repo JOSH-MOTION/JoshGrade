@@ -15,6 +15,7 @@ use tauri::{Emitter, State};
 
 mod autocut;
 mod jobs;
+mod media;
 mod project;
 mod trailer;
 mod video;
@@ -914,6 +915,9 @@ fn main() {
             work_load,
             work_save,
             work_missing,
+            media::media_sizes,
+            media::media_find,
+            media::media_find_stop,
             photos_rest,
             project::project_asked,
             project::project_home,
