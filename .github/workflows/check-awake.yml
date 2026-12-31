@@ -1,0 +1,20 @@
+name: Check the computer stays awake
+
+# During an export the computer must not fall asleep: ask the system itself.
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["src-tauri/src/awake.rs", ".github/workflows/check-awake.yml"]
+
+jobs:
+  awake:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel, macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustc --edition 2021 --test src-tauri/src/awake.rs -o awake-test.exe
+      - run: ./awake-test.exe
