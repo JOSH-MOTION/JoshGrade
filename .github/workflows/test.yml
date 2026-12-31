@@ -40,7 +40,7 @@ jobs:
           mkdir -p src-tauri/binaries
           for t in ffmpeg ffprobe; do cp "$(which $t)" src-tauri/binaries/$t-x86_64-unknown-linux-gnu; done
           pip install playwright numpy pillow
-          playwright install --with-deps webkit
+          playwright install --with-deps webkit chromium
           npm ci
 
       - name: Interface builds
@@ -66,7 +66,7 @@ jobs:
           export CLIP=/tmp/media/clip.mp4 BROLL=/tmp/media/broll.mp4 WORDS=/tmp/media/words.json OUT=/tmp/out
           export CUT_BIN=$PWD/target/release/examples/multicam TRAILER_BIN=$PWD/target/release/examples/trailer
           mkdir -p $OUT && cd tools/synctest
-          for t in ui_draft_test ui_editor_test ui_work_test; do echo "== $t"; python3 $t.py; done
+          bad=0; for t in ui_draft_test ui_editor_test ui_work_test; do echo "== $t"; python3 $t.py || bad=1; done; exit $bad
 
       - name: Keep the pictures if something failed
         if: failure()
