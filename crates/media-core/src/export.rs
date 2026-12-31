@@ -403,7 +403,7 @@ fn sanitize_id(p: &str) -> String {
 }
 
 /// (file, first frame on the timeline, frames, where it begins in the file in seconds)
-pub type Shot = (usize, usize, usize, f64);
+pub type Shot = (usize, usize, usize, f64, f64);
 
 /// A timeline for Premiere Pro and DaVinci Resolve: `video` and `audio` hold one list a track,
 /// from the bottom up. Files in `clear` are see-through and lie over the rest.
@@ -422,7 +422,7 @@ pub fn shots_xml(title: &str, files: &[&MediaInfo], lead: &MediaInfo, video: &[V
             (f.duration < 0.2).then(|| MediaInfo { duration: longest as f64 / fps, fps_num: lead.fps_num, fps_den: lead.fps_den, ..(*f).clone() })
         })
         .collect();
-    let mut item = |x: &mut String, id: String, (i, s, n, at): Shot, sound: bool| {
+    let mut item = |x: &mut String, id: String, (i, s, n, at, loud): Shot, sound: bool| {
         let f = stills[i].as_ref().unwrap_or(files[i]);
         let first = (at * fps).round() as usize;
         let len = (f.duration * fps).round() as usize;
@@ -432,7 +432,11 @@ pub fn shots_xml(title: &str, files: &[&MediaInfo], lead: &MediaInfo, video: &[V
             esc(&ffmpeg::file_name(Path::new(&f.path))), s + n, first + n,
             if !sound && clear.contains(&i) { "<alphatype>straight</alphatype>" } else { "" },
             file_xml(&format!("file-{}", sanitize_id(&f.path)), f, tb, ntsc, fps, &mut defined),
-            if sound { "<sourcetrack><mediatype>audio</mediatype><trackindex>1</trackindex></sourcetrack>" } else { "" }
+            match sound {
+                true if (loud - 1.0).abs() > 1e-3 => format!("<filter><effect><name>Audio Levels</name><effectid>audiolevels</effectid><effectcategory>audiolevels</effectcategory><effecttype>audiolevels</effecttype><mediatype>audio</mediatype><parameter><parameterid>level</parameterid><name>Level</name><valuemin>0</valuemin><valuemax>3.98109</valuemax><value>{:.5}</value></parameter></effect></filter><sourcetrack><mediatype>audio</mediatype><trackindex>1</trackindex></sourcetrack>", loud.clamp(0.0, 3.98109)),
+                true => "<sourcetrack><mediatype>audio</mediatype><trackindex>1</trackindex></sourcetrack>".to_string(),
+                false => String::new(),
+            }
         );
     };
     for (t, track) in video.iter().enumerate() {

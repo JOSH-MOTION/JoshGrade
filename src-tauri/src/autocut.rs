@@ -252,7 +252,7 @@ impl Drop for Luts {
 }
 
 fn whole(s: &multicam::Source) -> [EditClip; 1] {
-    [EditClip { path: s.path.clone(), info: Some(s.info.clone()), keep: vec![] }]
+    [EditClip { path: s.path.clone(), info: Some(s.info.clone()), keep: vec![], vol: None }]
 }
 
 /// The colour table for one file. A second camera is first matched to the main one, by a face
@@ -307,7 +307,7 @@ fn luts(t: &Tools, scene: &Scene, seen: &BTreeMap<usize, Watch>, spec: &mut Rend
             return Err("cancelled".into());
         }
         if !made.0.contains_key(&o.path) {
-            let clip = [EditClip { path: o.path.clone(), info: Some(o.info.clone()), keep: vec![] }];
+            let clip = [EditClip { path: o.path.clone(), info: Some(o.info.clone()), keep: vec![], vol: None }];
             let c = grade_core::lut::cube_string(&jobs::video_grade(t, &clip, g)?, 33, "JoshGrade video");
             made.0.insert(o.path.clone(), jobs::write_cube(&c)?.to_string_lossy().into_owned());
         }
@@ -424,7 +424,7 @@ pub fn job_caption_clear(app: AppHandle, path: String, captions: multicam::Capti
         let (fps, fps_s) = if ok { (i.fps(), format!("{}/{}", i.fps_num, i.fps_den)) } else { (25.0, "25/1".into()) };
         let ass = media_core::templates::to_ass(&captions.cues, tpl, &media_core::templates::RenderOpts { width: w, height: h, scale: if captions.scale > 0.0 { captions.scale } else { 1.0 }, position: captions.position.clone() });
         let out = Path::new(&dest);
-        multicam::clear_video(&t, &ass, (w, h), &fps_s, (i.duration * fps).round().max(1.0) as usize, png, f.as_deref(), out, &ctx.cancel, &mut |p| ctx.progress(p, Some("Making the captions…".into()))).map_err(|e| e.to_string())?;
+        multicam::clear_video(&t, &ass, (w, h), &fps_s, (i.duration * fps).round().max(1.0) as usize, png, f.as_deref(), out, &ctx.cancel, &mut |p| ctx.progress(p, Some("Making the captions".into()))).map_err(|e| e.to_string())?;
         // the same captions as text beside it, to change in Premiere itself
         let srt = out.with_extension("srt");
         std::fs::write(&srt, media_core::captions::to_srt(&captions.cues)).map_err(|e| e.to_string())?;
@@ -481,34 +481,46 @@ pub struct Shape {
     tall_captions: Option<multicam::Captions>,
 }
 
-/// Export the finished cut in the background.
+/// A name that isn't taken yet: "Sunday", "Sunday_2", …
+fn free(dir: &Path, name: &str, ext: &str) -> PathBuf {
+    let clean: String = name.trim().trim_matches('.').chars().map(|c| if c.is_control() || "<>:\"/\\|?*".contains(c) { '_' } else { c }).collect();
+    let clean = if clean.is_empty() { "Video".to_string() } else { clean };
+    (1..).map(|k| dir.join(if k == 1 { format!("{clean}.{ext}") } else { format!("{clean}_{k}.{ext}") })).find(|p| !p.exists()).unwrap()
+}
+
+/// Export the finished cut in the background: the picture with its sound, or the sound alone.
 #[tauri::command]
-pub fn job_autocut(app: AppHandle, state: CSt<'_>, scene: Scene, spec: RenderSpec, grade: Option<Settings>, shape: Shape, out_dir: String, name: String) -> u64 {
+pub fn job_autocut(app: AppHandle, state: CSt<'_>, scene: Scene, spec: RenderSpec, grade: Option<Settings>, shape: Shape, srt: Option<Vec<media_core::captions::Cue>>, out_dir: String, name: String) -> u64 {
     let f = fonts(&app);
     let mut spec = spec;
     let watched = seen(&state, &scene);
     multicam::describe(&scene, &watched, &mut spec.cuts);
-    jobs::start(&app, "autocut", format!("Video – {name}"), move |ctx| {
+    let d = spec.deliver.clone().unwrap_or_default();
+    let alone = d.sound_only();
+    jobs::start(&app, "autocut", format!("{} – {name}", if alone { "Sound" } else { "Video" }), move |ctx| {
         let t = tools()?;
-        let _luts = luts(&t, &scene, &watched, &mut spec, &grade, &ctx.cancel, &mut |p| ctx.progress(p as f32 * 0.05, Some("Matching the colour of each camera…".into())))?;
-        let kinds: Vec<bool> = [(shape.wide, false), (shape.tall, true)].into_iter().filter(|k| k.0).map(|k| k.1).collect();
+        let dir = Path::new(&out_dir);
+        let grade = grade.filter(|_| !alone);
+        let first = if grade.is_some() { 0.05 } else { 0.0 };
+        let _luts = luts(&t, &scene, &watched, &mut spec, &grade, &ctx.cancel, &mut |p| ctx.progress(p as f32 * first, Some("Matching the colour of each camera".into())))?;
+        let kinds: Vec<bool> = if alone { vec![false] } else { [(shape.wide, false), (shape.tall, true)].into_iter().filter(|k| k.0).map(|k| k.1).collect() };
         let mut outs = Vec::new();
         for (i, tall) in kinds.iter().enumerate() {
             spec.tall = *tall;
             if *tall {
                 spec.captions = shape.tall_captions.clone();
             }
-            let end = if *tall { "_9x16" } else { "" };
-            let mut out = Path::new(&out_dir).join(format!("{name}{end}.mp4"));
-            let mut k = 2;
-            while out.exists() {
-                out = Path::new(&out_dir).join(format!("{name}{end}_{k}.mp4"));
-                k += 1;
-            }
-            let msg = if *tall { "Rendering the tall version…" } else { "Rendering…" };
+            // only one of two needs to say that it is the tall one
+            let out = free(dir, &if *tall && kinds.len() > 1 { format!("{name}_9x16") } else { name.clone() }, d.ext());
+            let msg = match (alone, *tall, kinds.len()) { (true, ..) => "Making the sound", (_, true, 2) => "Making the tall video", (_, false, 2) => "Making the wide video", _ => "Making the video" };
             let n = kinds.len() as f32;
-            let p = multicam::render(&t, &scene, &spec, f.as_deref(), &out, &ctx.cancel, &mut |p| ctx.progress(0.05 + 0.949 * (i as f32 + p) / n, Some(msg.into()))).map_err(|e| e.to_string())?;
+            let p = multicam::render(&t, &scene, &spec, f.as_deref(), &out, &ctx.cancel, &mut |p| ctx.progress(first + (0.999 - first) * (i as f32 + p) / n, Some(msg.into()))).map_err(|e| e.to_string())?;
             outs.push(p.to_string_lossy().into_owned());
+        }
+        if let Some(c) = srt.filter(|c| !c.is_empty()) {
+            let out = free(dir, &name, "srt");
+            std::fs::write(&out, media_core::captions::to_srt(&c)).map_err(|e| e.to_string())?;
+            outs.push(out.to_string_lossy().into_owned());
         }
         Ok(outs)
     })

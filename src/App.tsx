@@ -1934,7 +1934,7 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
               <div className="bar"><span style={{ width: `${(batch.done / batch.total) * 100}%` }} /></div>
               <div className="row small">
                 <span>
-                  {batch.running ? `Saving ${Math.min(batch.done + 1, batch.total)} of ${batch.total}` : `Saved ${batch.done - batch.failed} of ${batch.total}`}
+                  {batch.running ? `${Math.min(99, Math.floor((batch.done / Math.max(1, batch.total)) * 100))}%, saving ${Math.min(batch.done + 1, batch.total)} of ${batch.total}` : `Saved ${batch.done - batch.failed} of ${batch.total}`}
                   {batch.failed > 0 && `, ${batch.failed} failed`}
                 </span>
                 {batch.running ? (

@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { save } from "@tauri-apps/plugin-dialog";
+import { ExportWindow, Order } from "./ExportWindow";
+import { db, extOf, toDeliver } from "./deliver";
+import { keys } from "./keys";
 import { PreviewNote, usePlayer, usePreviewSource } from "./preview";
 import { missingFiles, saved, useKept } from "./work";
 
 type MediaInfo = { path: string; duration: number; has_video: boolean; has_audio: boolean; width: number; height: number; fps_num: number; fps_den: number };
 export type EditItem = { path: string; kind: "video" | "audio"; info?: MediaInfo | null };
 type Seg = { start: number; end: number };
-type Clip = { path: string; info: MediaInfo; keep: Seg[] | null; pauses?: Seg[]; removedPauses?: number };
+type Clip = { path: string; info: MediaInfo; keep: Seg[] | null; pauses?: Seg[]; removedPauses?: number; /** Volume in percent; 100 = as recorded. */ vol?: number };
 type Look = { id: string; name: string; description: string };
 
 const baseName = (p: string) => p.split(/[\\/]/).pop() ?? p;
@@ -86,6 +88,14 @@ export function EditTab({ items, setItems, toast, visible }: { items: EditItem[]
   const source = usePreviewSource(clip?.path, visible);
   usePlayer(videoRef, clip?.path, source.url, visible);
   const total = clips.reduce((a, c) => a + keptLen(c), 0);
+
+  // a player can't go louder than its file: when a clip is turned up, the others are played lower
+  const vol = clip?.vol ?? 100;
+  const loudest = Math.max(100, ...clips.map((c) => c.vol ?? 100));
+  useEffect(() => {
+    if (videoRef.current) videoRef.current.volume = Math.min(1, vol / loudest);
+  }, [vol, loudest, clip?.path, source.url, visible]);
+  const setVol = (v: number, all = false) => setClips((cs) => cs.map((c, i) => (all || i === sel ? { ...c, vol: v === 100 ? undefined : v } : c)));
 
   const setKeep = useCallback((f: (k: Seg[], c: Clip) => Seg[] | null) => {
     setClips((cs) => cs.map((c, i) => (i === sel ? { ...c, keep: f(keptOf(c), c) } : c)));
@@ -192,26 +202,46 @@ export function EditTab({ items, setItems, toast, visible }: { items: EditItem[]
     setFinding(false);
   };
 
-  const exportVideo = async () => {
-    if (!clips.length) return;
-    const dest = await save({
-      title: "Export the edited video",
-      defaultPath: `${dirName(clips[0].path)}/${clips.length > 1 ? "Edit" : stem(clips[0].path) + "_edit"}.mp4`,
-      filters: [{ name: "MP4 video", extensions: ["mp4"] }],
-    });
-    if (!dest) return;
-    try {
-      await invoke("job_edit_export", {
-        clips: clips.map((c) => ({ path: c.path, info: c.info, keep: keptOf(c) })),
-        grade: grade.on ? { auto: grade.auto, look: grade.look, strength: grade.strength } : null,
-        dest,
-        voice,
+  const [asking, setAsking] = useState(false);
+  const lead = clips[0]?.info;
+  const sizeOf = (short: number): [number, number] => {
+    const [w, h] = [lead?.width || 1920, lead?.height || 1080];
+    const k = short ? short / Math.min(w, h) : 1;
+    return [Math.floor(Math.round(w * k) / 2) * 2, Math.floor(Math.round(h * k) / 2) * 2];
+  };
+  const exportNow = async (e: Order): Promise<boolean> => {
+    // the stretch asked for, counted along the finished video
+    const [a, b] = e.part ?? [0, total];
+    let at = 0;
+    const list = clips.flatMap((c) => {
+      const keep = keptOf(c).flatMap((s) => {
+        const from = at;
+        at += s.end - s.start;
+        const [x, y] = [Math.max(a, from), Math.min(b, at)];
+        return y - x > 0.04 ? [{ start: s.start + x - from, end: s.start + y - from }] : [];
       });
-      toast("Exporting in the background. Follow it in Jobs (bottom left), and keep editing.");
-    } catch (e) {
-      toast(String(e));
+      return keep.length ? [{ path: c.path, info: c.info, keep, vol: (c.vol ?? 100) / 100 }] : [];
+    });
+    if (!list.length) return toast("There is nothing in that part."), false;
+    const sep = e.dir.includes("\\") ? "\\" : "/";
+    const file = e.name.replace(/[<>:"/\\|?*\x00-\x1f]/g, "_");
+    // never over another file
+    let dest = `${e.dir}${sep}${file}.${extOf(e.choice)}`;
+    for (let k = 2; !(await missingFiles([dest])).length && k < 500; k++) dest = `${e.dir}${sep}${file}_${k}.${extOf(e.choice)}`;
+    try {
+      await invoke("job_edit_export", { clips: list, grade: grade.on ? { auto: grade.auto, look: grade.look, strength: grade.strength } : null, dest, voice, deliver: toDeliver(e.choice) });
+      return true;
+    } catch (x) {
+      toast(String(x));
+      return false;
     }
   };
+  useEffect(() => {
+    if (!visible) return;
+    const f = (e: Event) => clips.length > 0 && (e.preventDefault(), videoRef.current?.pause(), setAsking(true));
+    window.addEventListener("jg-export", f);
+    return () => window.removeEventListener("jg-export", f);
+  }, [visible, clips.length]);
 
   const move = (i: number, d: number) => {
     const j = i + d;
@@ -249,6 +279,13 @@ export function EditTab({ items, setItems, toast, visible }: { items: EditItem[]
 
   return (
     <>
+      {asking && lead && (
+        <ExportWindow
+          ask={{ from: "edit", name: clips.length > 1 ? "Edit" : `${stem(clips[0].path)}_edit`, dir: dirName(clips[0].path), source: { w: lead.width, h: lead.height, fps: [lead.fps_num || 25, lead.fps_den || 1] }, sizeOf, length: total, level: voice ? -14 : null }}
+          onClose={() => setAsking(false)}
+          onExport={exportNow}
+        />
+      )}
       <aside className="strip media-lists" aria-label="Clips">
         <section>
           <h2>Clips (joined in this order)</h2>
@@ -390,6 +427,11 @@ export function EditTab({ items, setItems, toast, visible }: { items: EditItem[]
 
         <div className="group">
           <h2>Sound</h2>
+          <div className="slider">
+            <div className="slider-head"><label htmlFor="e-vol">Volume of this clip</label><output>{vol}%, {db(vol / 100)}</output></div>
+            <div className="slider-track"><input id="e-vol" type="range" min={0} max={200} value={vol} disabled={!clip} onChange={(e) => setVol(+e.target.value)} onDoubleClick={() => setVol(100)} /></div>
+          </div>
+          {clips.length > 1 && <button className="wide" disabled={clips.every((c) => (c.vol ?? 100) === vol)} onClick={() => setVol(vol, true)}>This volume on all {clips.length} clips</button>}
           <label className="check"><input type="checkbox" checked={voice} onChange={(e) => setVoice(e.target.checked)} /> Clean up the voice</label>
           <p className="save-hint">Lowers rumble, hiss and fan noise, makes speech clearer and sets a steady loudness for online. You hear it in the exported video. It can't fully remove the echo of a big hall.</p>
         </div>
@@ -398,9 +440,9 @@ export function EditTab({ items, setItems, toast, visible }: { items: EditItem[]
           <h2>Export</h2>
           <p className="save-hint">
             {clips.length ? `${clips.length} clip${clips.length > 1 ? "s" : ""} → one video, ${fmt(total)} long. ` : ""}
-            Exports run in the background, so you can start more than one and keep working.
+            Choose the kind of file, size, quality and sound, or the sound alone. Shortcut: {keys("E")}
           </p>
-          <button className="primary wide" disabled={!clips.length} onClick={exportVideo}>Export video…</button>
+          <button className="primary wide" disabled={!clips.length} onClick={() => { videoRef.current?.pause(); setAsking(true); }}>Export…</button>
         </div>
       </section>
     </>

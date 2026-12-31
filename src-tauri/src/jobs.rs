@@ -4,6 +4,7 @@
 
 use grade_core::{lut, Settings};
 use media_core::captions;
+use media_core::deliver::Deliver;
 use media_core::edit::{self, EditClip, ExportOptions, Segment};
 use media_core::export::{self, RenderOptions};
 use media_core::ffmpeg::{self, Tools};
@@ -66,6 +67,7 @@ impl Ctx {
             j.clone()
         };
         let _ = self.app.emit("job", info);
+        icon(&self.app);
     }
     pub fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::Relaxed)
@@ -89,6 +91,7 @@ pub fn start(app: &AppHandle, kind: &str, title: String, work: impl FnOnce(&Ctx)
     };
     jobs.map.lock().unwrap().insert(id, (info.clone(), cancel.clone()));
     let _ = app.emit("job", info);
+    icon(app);
     let app = app.clone();
     std::thread::spawn(move || {
         let ctx = Ctx { id, app: app.clone(), cancel: cancel.clone(), last: Mutex::new(Instant::now() - std::time::Duration::from_secs(1)) };
@@ -116,8 +119,33 @@ pub fn start(app: &AppHandle, kind: &str, title: String, work: impl FnOnce(&Ctx)
             j.clone()
         };
         let _ = app.emit("job", info);
+        icon(&app);
     });
     id
+}
+
+/// How far all running jobs are together, 0..=100. None = nothing is running.
+fn whole(jobs: &Jobs) -> Option<u64> {
+    let m = jobs.map.lock().unwrap();
+    let v: Vec<f32> = m.values().filter(|(j, _)| j.state == "running").map(|(j, _)| j.progress.max(0.0)).collect();
+    (!v.is_empty()).then(|| (v.iter().sum::<f32>() / v.len() as f32 * 100.0).floor().clamp(0.0, 99.0) as u64)
+}
+
+/// The same percentage on the app's icon, in the Dock or on the taskbar.
+fn icon(app: &AppHandle) {
+    static SHOWN: Mutex<Option<u64>> = Mutex::new(None);
+    let now = whole(&app.state::<Arc<Jobs>>());
+    let mut was = SHOWN.lock().unwrap();
+    if *was == now {
+        return;
+    }
+    *was = now;
+    if cfg!(any(windows, target_os = "macos")) {
+        if let Some(w) = app.get_webview_window("main") {
+            use tauri::window::{ProgressBarState, ProgressBarStatus};
+            let _ = w.set_progress_bar(ProgressBarState { status: Some(if now.is_some() { ProgressBarStatus::Normal } else { ProgressBarStatus::None }), progress: now });
+        }
+    }
 }
 
 #[tauri::command]
@@ -269,21 +297,23 @@ pub fn write_cube(text: &str) -> Result<PathBuf, String> {
 }
 
 #[tauri::command]
-pub fn job_edit_export(app: AppHandle, clips: Vec<EditClip>, grade: Option<Settings>, dest: String, voice: Option<bool>) -> u64 {
+pub fn job_edit_export(app: AppHandle, clips: Vec<EditClip>, grade: Option<Settings>, dest: String, voice: Option<bool>, deliver: Option<Deliver>) -> u64 {
     let title = format!("Export {}", base(&dest));
     start(&app, "edit", title, move |ctx| {
         let t = tools()?;
-        let mut opts = ExportOptions { voice: voice.unwrap_or(false), ..Default::default() };
-        let lut = match &grade {
+        let picture = deliver.as_ref().is_none_or(|d| !d.sound_only());
+        let mut opts = ExportOptions { voice: voice.unwrap_or(false), deliver, ..Default::default() };
+        let lut = match grade.as_ref().filter(|_| picture) {
             Some(s) => {
-                ctx.progress(0.0, Some("Working out the grade…".into()));
+                ctx.progress(0.0, Some("Working out the grade".into()));
                 Some(video_lut(&t, &clips, s)?)
             }
             None => None,
         };
         opts.lut = lut.as_ref().map(|p| p.to_string_lossy().into_owned());
-        ctx.progress(0.01, Some("Rendering…".into()));
-        let r = edit::export(&t, &clips, &opts, Path::new(&dest), &ctx.cancel, |p| ctx.progress(0.01 + p * 0.99, None));
+        let say = if picture { "Making the video" } else { "Making the sound" };
+        ctx.progress(0.01, Some(say.into()));
+        let r = edit::export(&t, &clips, &opts, Path::new(&dest), &ctx.cancel, |p| ctx.progress(0.01 + p * 0.989, Some(say.into())));
         if let Some(l) = lut {
             let _ = std::fs::remove_file(l);
         }
@@ -321,7 +351,7 @@ pub async fn edit_graded_frame(path: String, time: f64, settings: Option<Setting
         let (w, h, rgb) = edit::frame_rgb(&t, Path::new(&path), time, 960).map_err(|e| e.to_string())?;
         let mut photo = grade_core::Photo { width: w, height: h, data: rgb.chunks_exact(3).map(|c| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0]).collect(), from_raw: false };
         if let Some(s) = settings {
-            let clip = EditClip { path: path.clone(), info: None, keep: vec![] };
+            let clip = EditClip { path: path.clone(), info: None, keep: vec![], vol: None };
             let key = format!("{path}");
             let analysis = {
                 static CACHE: Mutex<Option<(String, grade_core::Analysis)>> = Mutex::new(None);
@@ -410,7 +440,7 @@ mod tests {
         let (mut plain, mut graded, mut seen) = (Vec::new(), Vec::new(), Vec::new());
         for (name, hlg) in [("sdr.mkv", false), ("hdr.mkv", true)] {
             let p = make(name, hlg);
-            let clips = [EditClip { path: p.clone(), info: None, keep: vec![] }];
+            let clips = [EditClip { path: p.clone(), info: None, keep: vec![], vol: None }];
             let cube = video_lut(&t, &clips, &settings).unwrap();
             for lut in [None, Some(cube.to_string_lossy().into_owned())] {
                 let out = dir.join("out.mp4");

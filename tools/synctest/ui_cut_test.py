@@ -107,7 +107,7 @@ with sync_playwright() as p:
     pg.get_by_role("button", name=re.compile("Comes in at")).click(); time.sleep(1.2); pg.screenshot(path=V + "/c4.png"); ok("name on screen", pg.locator(".ac-frame .lower text").count() == 2)
     side("Export"); pg.get_by_role("button", name="See tall").click(); time.sleep(1); pg.screenshot(path=V + "/c5.png"); pg.get_by_role("button", name="See wide").click()
     pg.get_by_role("button", name="Timeline (XML)…").click(); time.sleep(1); ok("cut timeline saved", os.path.exists("ui_cut.xml"))
-    pg.get_by_role("button", name="Export video…").click(); t0 = time.time()
+    pg.get_by_role("button", name="Export…").click(); pg.locator(".xw").get_by_role("button", name="Export", exact=True).click(); t0 = time.time()
     while "job_autocut" not in CALLS and time.time() - t0 < 5: time.sleep(.2)
     time.sleep(25); a = CALLS["job_autocut"][0]; want = sum(c["end"] - c["start"] for c in a["spec"]["cuts"])
     d = float(subprocess.check_output(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", "ui_out.mp4"])); ok("export is as long as planned", abs(d - want) < .1, f"{d:.2f} {want:.2f}")

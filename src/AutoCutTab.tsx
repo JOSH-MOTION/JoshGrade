@@ -10,6 +10,9 @@ import { TApi, TRow, TSel, Timeline } from "./Timeline";
 import { Bar, EffectControls, EffectsPanel, Media, MediaInfo, ProjectPanel, SourceView, Tool, code } from "./Panels";
 import { Carried, Dropped } from "./drag";
 import { Fx, Into, crossing, effect, look, loudness, newFx, toOps, transitionName } from "./fx";
+import { ExportWindow, Order } from "./ExportWindow";
+import { db, toDeliver } from "./deliver";
+import { keys } from "./keys";
 import { thumbsRest } from "./thumbs";
 import { CaptionTools, useCaptions } from "./useCaptions";
 import { Cue, Word } from "./captionEdit";
@@ -31,7 +34,7 @@ export type Opened = { scene: Scene; name: string; dir: string; words?: Word[] }
 type Snap = { plan: Plan; words: Word[] | undefined; lowers: Lower[]; overs: Over[]; tracks: Track[] };
 const ALL_ON = { names: true, captions: true, overs: true, sound: true, music: true };
 type Kept = { open: Opened; plan: Plan | null; words?: Word[]; lowers: Lower[]; picked: number[]; o?: Partial<typeof FRESH>; T?: number; overs?: Over[]; tracks?: Track[]; bin?: Media[]; notes?: number[]; lit?: typeof ALL_ON; png?: boolean };
-const FRESH = { pace: "normal", remove_bad: true, silence: true, main: -1, tall: false, grade: false, look: "natural", strength: 1, vibrance: 15, voice: true, wide: true, alsoTall: false };
+const FRESH = { pace: "normal", remove_bad: true, silence: true, main: -1, tall: false, grade: false, look: "natural", strength: 1, vibrance: 15, voice: true, wide: true, alsoTall: false, /** Volume of the whole tracks A1 and A2, in percent. */ a1: 100, a2: 100 };
 
 const baseName = (p: string) => p.split(/[\\/]/).pop() ?? p;
 const dirName = (p: string) => p.slice(0, Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\")));
@@ -186,7 +189,7 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
   const [lowers, setLowers] = useState<Lower[]>([]);
   const [looks, setLooks] = useState<Look[]>([]);
   const [pick, setPick] = useState<TSel>(null); // what is chosen on the timeline
-  const sel = pick?.row === "picture" ? pick.id : null;
+  const sel = pick?.row === "picture" || pick?.row === "sound" ? pick.id : null; // a clip, by its picture or its sound
   const setSel = (i: number | null) => setPick(i === null ? null : { row: "picture", id: i });
   const [gone, setGone] = useState<number | null>(null); // chosen removed part
   const [T, setT] = useState(0); // shared clock
@@ -579,6 +582,9 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
       if (into?.flash) css(flash.current, "background", into.flash.c);
     }
   };
+  // a player can't go louder than its file: when something is turned up, everything else goes down
+  const loudest = useMemo(() => Math.max(1, ...cuts.map((c) => (loudness(opsOf(c), 1e9, 2e9) || 0) * (o.a1 / 100)), ...tracks.map((x) => x.vol * (o.a2 / 100)), ...overs.map((x) => x.vol)), [cuts, tracks, overs, o.a1, o.a2]);
+  const heardAt = (v: number) => Math.min(1, Math.max(0, v / loudest));
   const overAt = (u: number) => (lit.overs ? overs.filter((x) => { const a = outOf(x.at); return u >= a - 1e-6 && u < a + x.len; }).pop() : undefined);
   const paintOver = (u: number, run: boolean) => {
     const [box, v] = [overLay.current, overVid.current];
@@ -602,7 +608,7 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
     }
     if (!v.dataset.photo) {
       v.muted = !x.vol;
-      v.volume = Math.min(1, x.vol);
+      v.volume = heardAt(x.vol);
       if (run && now && v.paused && !v.ended) v.play().catch(() => {});
       else if ((!run || !now) && !v.paused) v.pause();
     }
@@ -630,7 +636,7 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
       const want = x.from + Math.max(0, sec);
       if (!run || sec < 0) { a.pause(); if (a.readyState > 0 && Math.abs(a.currentTime - want) > 0.05) a.currentTime = want; continue; }
       if (a.readyState > 0 && !a.seeking && Math.abs(a.currentTime - want) > 0.25) a.currentTime = want;
-      a.volume = Math.min(1, Math.max(0, x.vol * (x.fin ? Math.min(1, sec / x.fin) : 1) * (x.fout ? Math.min(1, (x.len - sec) / x.fout) : 1)));
+      a.volume = heardAt((x.vol * o.a2 / 100) * (x.fin ? Math.min(1, sec / x.fin) : 1) * (x.fout ? Math.min(1, (x.len - sec) / x.fout) : 1));
       if (a.paused && !a.ended) a.play().catch(() => {});
     }
   };
@@ -687,7 +693,7 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
     const own = ownSound(s, t);
     const off = want - a.currentTime;
     const ops = c ? opsOf(c) : [];
-    const vol = lit.sound ? Math.min(1, c ? loudness(ops, t - c.start, c.end - c.start) : 1) : 0;
+    const vol = lit.sound ? heardAt((c ? loudness(ops, t - c.start, c.end - c.start) : 1) * (o.a1 / 100)) : 0;
     if (holds(a, s.path) && (a.dataset.photo || ((!jump || Math.abs(off) < 0.04) && !(jump && crossingNow)) || (jump && crossingNow && L.was === i))) {
       a.muted = !own || !vol;
       if (own) a.volume = vol;
@@ -835,7 +841,7 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [playing, visible, scene, plan, turn, overs, tracks, lit]);
+  }, [playing, visible, scene, plan, turn, overs, tracks, lit, o.a1, o.a2]);
   useEffect(() => {
     thumbsRest(playing || !visible);
   }, [playing, visible]);
@@ -983,6 +989,16 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
     if (where.over !== undefined) setOvers((v) => v.map((x) => (x.id === where.over ? { ...x, fx } : x)));
     else setPlan((p) => p && { ...p, cuts: p.cuts.map((c, i) => (i === where.shot ? { ...c, fx } : c)) });
   };
+  /** The volume of one clip, or of every clip, in percent. */
+  const withVol = (fx: Fx[] | undefined, v: number): Fx[] => [...(fx ?? []).filter((f) => f.id !== "volume"), ...(v === 100 ? [] : [{ id: "volume", p: { vol: v } }])];
+  const volOf = (c?: { fx?: Fx[] }) => (c?.fx?.find((f) => f.id === "volume" && !f.off)?.p.vol ?? 100);
+  const setVol = (i: number | "all", v: number) => {
+    const n = Math.round(Math.min(200, Math.max(0, v)));
+    if (i === "all") keepPast();
+    else keepOnce(`fx${i}volume.vol`);
+    setDraft(null);
+    setPlan((p) => p && { ...p, cuts: p.cuts.map((c, k) => (i === "all" || k === i ? { ...c, fx: withVol(c.fx, n) } : c)) });
+  };
   const setInto = (i: number, into: Into | null, what: string) => {
     keepOnce(`into${i}${what}`);
     setDraft(null);
@@ -1026,7 +1042,7 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
       return put(m, at.row === "music" ? "music" : ["overs", "names", "captions"].includes(at.row ?? "") ? "over" : "insert", a, b, u);
     }
     if (at.screen) return useEffectOn(l, l.kind === "transition" ? { shot: cur } : undefined);
-    if (at.id === undefined || !(at.row === "picture" || at.row === "overs")) return at.tml ? toast("Drop it on a clip.") : undefined;
+    if (at.id === undefined || !(at.row === "picture" || at.row === "sound" || at.row === "overs")) return at.tml ? toast("Drop it on a clip.") : undefined;
     if (at.row === "overs") return useEffectOn(l, { over: at.id });
     const c = cuts[at.id];
     // a transition goes to the end that is nearest
@@ -1074,7 +1090,7 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
   };
   /** Cut a block in two at `u` in the finished video. */
   const splitAt = (row: string, id: number, u: number) => {
-    if (row === "picture") {
+    if (row === "picture" || row === "sound") {
       const c = cuts[id];
       const t = c.start + u - starts[id];
       if (t - c.start < 0.1 || c.end - t < 0.1) return;
@@ -1169,6 +1185,13 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
       if (e.key === "Delete" || e.key === "Backspace") return deletePicked();
       if (e.key === "`") return setBig((b) => !b);
       if (e.key === "Escape" && razor) return setRazor(false);
+      if ((e.key === "[" || e.key === "]") && cuts[onShot]) {
+        // one decibel down or up, as in Premiere
+        const k = 10 ** ((e.key === "[" ? -1 : 1) / 20);
+        if (chosenTrack) return keepOnce(`track${chosenTrack.id}vol`), setDraft(null), setTracks((v) => v.map((x) => (x.id === chosenTrack.id ? { ...x, vol: Math.min(2, x.vol * k) } : x)));
+        const v = volOf(cuts[onShot]);
+        return setVol(onShot, e.key === "[" ? Math.min(v - 1, v * k) : Math.max(v + 1, v * k));
+      }
       if (e.key === "v") return setRazor(false);
       if (e.key === "c") return setRazor(true);
       if (focus === "source" && source && left === "source" && !big) return; // these belong to the Source screen
@@ -1204,7 +1227,7 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
       return { ...x, start: Math.max(0, start), from: photo ? x.from : x.from + gone, len: x.len - gone };
     };
     return {
-      cuts: list.map((c) => ({ ...c, ops: lit.sound ? toOps(c.fx) : [...toOps(c.fx).filter((x) => x.k !== "vol"), { k: "vol", v: [0] }] })), main, tall, voice: o.voice,
+      cuts: list.map((c) => ({ ...c, ops: toOps(c.fx) })), main, tall, voice: o.voice, levels: [lit.sound ? o.a1 / 100 : 0, o.a2 / 100],
       captions: lit.captions ? await captionsFor(tall, base) : null,
       lowers: lit.names ? lowers.filter((l) => l.name.trim()).map((l) => plainLower(l, outOf(l.at) - base)).filter((l) => l.start + l.len > 0) : [],
       overs: lit.overs ? overs.map((x) => { const { fx, ...r } = late(x, outOf(x.at) - base, isPhoto(x.path)); return { ...r, ops: toOps(fx) }; }).filter((x) => x.len > 0.04) : [],
@@ -1235,17 +1258,49 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
     setBusy(false);
     setStep(null);
   };
-  const exportVideo = async () => {
-    if (!scene || !open) return;
-    const dir = await pickPath({ directory: true, title: "Where should the video go?", defaultPath: open.dir });
-    if (typeof dir !== "string") return;
+  // ---------- export
+  const [asking, setAsking] = useState(false);
+  const lead = scene?.sources.find((x) => x.camera === main && !isPhoto(x.path))?.info ?? scene?.sources.find((x) => x.camera !== null && !isPhoto(x.path))?.info;
+  /** The same sizes as `size` in crates/media-core/src/multicam.rs. */
+  const sizeOf = (short: number, shape: "wide" | "tall"): [number, number] => {
+    const big = Math.max(lead?.width ?? 1920, lead?.height ?? 1080);
+    const s = short || (big >= 3840 ? 2160 : big >= 1900 ? 1080 : 720);
+    const l = Math.round((s * 16) / 9 / 2) * 2;
+    return shape === "wide" ? [l, s] : short ? [s, l] : [Math.min(1080, s), Math.min(1920, l)];
+  };
+  /** The clips of a stretch of the finished video. */
+  const between = (a: number, b: number) => cuts.flatMap((c, i): Cut[] => {
+    const [x, y] = [Math.max(a, starts[i]), Math.min(b, starts[i] + c.end - c.start)];
+    return y - x < 0.03 ? [] : [{ ...c, start: c.start + x - starts[i], end: c.start + y - starts[i], into: x > starts[i] + EPS ? undefined : c.into }];
+  });
+  const exportNow = async (e: Order): Promise<boolean> => {
+    if (!scene || !open) return false;
+    const [a, b] = e.part ?? [0, total];
+    const list = e.part ? between(a, b) : cuts;
+    if (!list.length) return toast("There is nothing in that part."), false;
+    const [wide, tall] = [e.choice.shape !== "tall", e.choice.shape !== "wide"];
+    const text = async (t: boolean) => (e.burn ? await captionsFor(t, a) : null);
     try {
-      await invoke("job_autocut", { scene, spec: await spec(cuts, false), grade, shape: { wide: o.wide, tall: o.alsoTall, tall_captions: o.alsoTall ? await captionsFor(true) : null }, outDir: dir, name: `${open.name}_cut` });
-      toast("Exporting in the background. Follow it in Jobs (bottom left).");
-    } catch (e) {
-      toast(String(e));
+      const main = await spec(list, false, a);
+      const srt = e.srt ? ((await captionsFor(false, a))?.cues ?? []).filter((c) => c.start < b - a).map((c) => ({ ...c, end: Math.min(c.end, b - a) })) : null;
+      await invoke("job_autocut", { scene, spec: { ...main, captions: wide ? await text(false) : null, deliver: toDeliver(e.choice) }, grade, shape: { wide, tall, tall_captions: tall ? await text(true) : null }, srt, outDir: e.dir, name: e.name });
+      return true;
+    } catch (x) {
+      toast(String(x));
+      return false;
     }
   };
+  useEffect(() => {
+    if (!visible) return;
+    const f = (e: Event) => {
+      if (!cuts.length) return;
+      e.preventDefault();
+      setPlaying(false);
+      setAsking(true);
+    };
+    window.addEventListener("jg-export", f);
+    return () => window.removeEventListener("jg-export", f);
+  }, [visible, cuts.length]);
   const exportSrt = async () => {
     if (!open || !cues.length) return;
     const dest = await save({ title: "Save the captions", defaultPath: `${open.dir}/${open.name}_cut.srt`, filters: [{ name: "SRT", extensions: ["srt"] }] });
@@ -1293,13 +1348,13 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
       { id: "overs", tag: "V2", label: "Over", height: 50, shown: eye("overs"), hint: "Drop a clip or picture here to lay it over the video", items: overs.map((x) => ({ id: x.id, start: outOf(x.at), end: Math.min(total, outOf(x.at) + x.len), text: baseName(x.path), color: "#4b5f86", fx: !!x.fx?.length, pics: { path: x.path, from: x.from, still: isPhoto(x.path) } })) },
       { id: "picture", tag: "V1", label: many ? "Cameras" : "Video", height: 66, items: cuts.map((c, i) => {
         const x = shotOf(scene, c.camera, c.start + 0.02);
-        return { id: i, start: starts[i], end: starts[i] + c.end - c.start, text: many && !x?.added ? scene.cameras[c.camera] : baseName(x?.path ?? ""), color: x?.added ? "#5b6b5a" : camColor(c.camera), flag: !!c.note, fx: !!c.fx?.length, into: c.into ? { name: transitionName(c.into.kind), len: c.into.len } : undefined, pics: x ? { path: x.path, from: at(x, c.start), still: isPhoto(x.path) } : undefined, title: `${(c.end - c.start).toFixed(1)} s${c.note ? `. ${c.note}` : ""}` };
+        return { id: i, start: starts[i], end: starts[i] + c.end - c.start, text: many && !x?.added ? scene.cameras[c.camera] : baseName(x?.path ?? ""), color: x?.added ? "#5b6b5a" : camColor(c.camera), flag: !!c.note, fx: !!c.fx?.some((f) => f.id !== "volume"), into: c.into ? { name: transitionName(c.into.kind), len: c.into.len } : undefined, pics: x ? { path: x.path, from: at(x, c.start), still: isPhoto(x.path) } : undefined, title: `${(c.end - c.start).toFixed(1)} s${c.note ? `. ${c.note}` : ""}` };
       }) },
-      { id: "sound", tag: "A1", label: "Sound", height: 46, shown: { ...eye("sound"), kind: "sound" }, levels: { perSec: 10, data: sound } },
-      { id: "music", tag: "A2", label: "Music", height: 32, shown: { ...eye("music"), kind: "sound" }, hint: "Drop music here", items: tracks.map((x) => ({ id: x.id, start: x.start, end: Math.min(total, x.start + x.len), text: baseName(x.path), color: "#3f7a58" })) },
+      { id: "sound", tag: "A1", label: "Sound", height: 56, shown: { ...eye("sound"), kind: "sound" }, levels: { perSec: 10, data: sound, vol: o.a1 / 100 }, items: cuts.map((c, i) => ({ id: i, start: starts[i], end: starts[i] + c.end - c.start, fixed: true, vol: volOf(c) / 100, title: "The sound of this clip" })) },
+      { id: "music", tag: "A2", label: "Music", height: 32, shown: { ...eye("music"), kind: "sound" }, hint: "Drop music here", items: tracks.map((x) => ({ id: x.id, start: x.start, end: Math.min(total, x.start + x.len), text: baseName(x.path), color: "#3f7a58", vol: x.vol })) },
     ];
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scene, plan, lowers, overs, tracks, lit, cues, starts, sound, outOf, inOf, total, !!words]);
+  }, [scene, plan, lowers, overs, tracks, lit, cues, starts, sound, outOf, inOf, total, !!words, o.a1]);
   const held = useRef<{ plan: Plan; lowers: Lower[]; overs: Over[]; tracks: Track[] } | null>(null);
   const grab = (row: string, id: number, how: "move" | "start" | "end", d: number, done: boolean) => {
     if (!scene || !plan) return;
@@ -1426,6 +1481,13 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
   return (
     <main className={`nle ${big ? "big" : ""}`} style={{ gridTemplateRows: big ? "minmax(0,1fr)" : `${sizes.top * 100}% 7px minmax(0,1fr)` }}>
       <Carried />
+      {asking && lead && (
+        <ExportWindow
+          ask={{ from: "timeline", name: `${open!.name}_cut`, dir: open!.dir, source: { w: lead.width || 1920, h: lead.height || 1080, fps: [lead.fps_num || 25, lead.fps_den || 1] }, sizeOf, length: total, shapes: o.tall ? "tall" : "wide", captions: cues.length ? { on: lit.captions } : undefined, now: nowOut }}
+          onClose={() => setAsking(false)}
+          onExport={exportNow}
+        />
+      )}
       <div className="nle-top">
         <div className="nle-mons" style={{ gridTemplateColumns: big ? "minmax(0,1fr)" : `${sizes.source * 100}% 7px minmax(0,1fr)` }}>
           <section className={`mon source ${focus === "source" ? "focus" : ""}`} aria-label="Source" onPointerDown={() => setFocus("source")}>
@@ -1444,7 +1506,8 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
                   <EffectControls
                     name={chosenOver ? baseName(chosenOver.path) : cuts[onShot] ? `${baseName(shotOf(scene, cuts[onShot].camera, cuts[onShot].start + 0.02)?.path ?? "")}, clip ${onShot + 1}` : null}
                     fx={fxNow} set={(f, w) => setFx(f, w)} into={chosenOver ? undefined : (cuts[onShot]?.into ?? null)} setInto={(x, w) => setInto(onShot, x, w)}
-                    picture sound={!chosenOver} canCopy={fxNow.length > 0}
+                    picture sound={!chosenOver} canCopy={fxNow.length > 0} soundFirst={pick?.row === "sound"}
+                    soundMore={cuts.length > 1 && <button className="wide" disabled={cuts.every((c) => volOf(c) === volOf(cuts[onShot]))} onClick={() => setVol("all", volOf(cuts[onShot]))}>This volume on all {cuts.length} clips</button>}
                     onCopy={() => { clip.current = { fx: fxNow }; setFocus("edit"); toast("Effects copied. Choose another clip and press Paste."); }}
                     onPaste={clip.current ? () => setFx(clip.current!.fx, "paste") : undefined}
                     onAll={chosenOver ? undefined : () => { keepPast(); setPlan((p) => p && { ...p, cuts: p.cuts.map((c) => ({ ...c, fx: fxNow })) }); toast(`The same effects are now on all ${cuts.length} clips. Undo brings the old ones back.`); }}
@@ -1589,6 +1652,12 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
                 <h2>Sound</h2>
                 <label className="check"><input type="checkbox" checked={o.voice} onChange={(e) => set("voice", e.target.checked)} /> Clean up the voice</label>
                 <p className="save-hint">The recorder is used if there is one, otherwise the main camera, so the sound doesn't jump when the picture changes. Turn this off for music and dancing.</p>
+                <h3>Volume</h3>
+                {([["a1", "Voice, A1"], ["a2", "Music, A2"]] as const).map(([k, n]) => (
+                  <label key={k} className="fx-row"><span>{n}</span><input type="range" min={0} max={200} value={o[k]} aria-label={`Volume of ${n}`} onChange={(e) => { setDraft(null); set(k, +e.target.value); }} onDoubleClick={() => set(k, 100)} /><output>{o[k]}%</output></label>
+                ))}
+                <p className="save-hint">These change the whole track. For one clip, click its sound on A1 and pull its line up or down.</p>
+                <h3>Music</h3>
                 <button className="wide" onClick={chooseFiles}>Add music…</button>
                 <p className="save-hint">Music lies on its own track (A2) and goes down by itself while someone speaks. You hear that in the preview minute and the export.</p>
               </div>
@@ -1602,9 +1671,8 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
                     <button className={o.tall ? "on" : ""} aria-pressed={o.tall} onClick={() => set("tall", true)}>See tall</button>
                   </div>
                   <button className="wide" disabled={busy || !cuts.length} onClick={preview} title="A quick small render from here, exactly as the export will look and sound">Preview a minute as it will export</button>
-                  <label className="check"><input type="checkbox" checked={o.wide} onChange={(e) => set("wide", e.target.checked)} /> Wide 16:9</label>
-                  <label className="check"><input type="checkbox" checked={o.alsoTall} onChange={(e) => set("alsoTall", e.target.checked)} /> Tall 9:16 (follows the face)</label>
-                  <button className="primary wide" disabled={!cuts.length || !(o.wide || o.alsoTall)} onClick={exportVideo}>Export video…</button>
+                  <button className="primary wide" disabled={!cuts.length} onClick={() => { setPlaying(false); setAsking(true); }}>Export…</button>
+                  <p className="save-hint">Choose the kind of file, size, quality and sound, or the sound alone. Shortcut: {keys("E")}</p>
                 </div>
                 <div className="group export">
                   <h2>Continue in Premiere Pro</h2>
@@ -1677,15 +1745,21 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
                   setPick(p);
                   setGone(null);
                   const it = p && rows.find((x) => x.id === p.row)?.items?.find((x) => x.id === p.id);
-                  if (it && !playing && (nowOut() < it.start || nowOut() >= it.end)) seek(p.row === "picture" ? cuts[p.id].start + 0.02 : inOf(it.start) + 0.02);
+                  if (it && !playing && (nowOut() < it.start || nowOut() >= it.end)) seek(p.row === "picture" || p.row === "sound" ? cuts[p.id].start + 0.02 : inOf(it.start) + 0.02);
                 }}
                 onSeek={(t) => seek(Math.min(inOf(t), t > total - 0.03 ? cuts[cuts.length - 1].end - 0.03 : Infinity))}
                 onOpen={(row, id) => {
-                  if (row === "picture" || row === "overs" || row === "music") return setLeft("controls");
+                  if (row === "picture" || row === "sound" || row === "overs" || row === "music") return setLeft("controls");
                   const it = rows.find((x) => x.id === row)?.items?.find((x) => x.id === id);
                   if (it) { seek(inOf(it.start) + 0.01); setPlaying(true); }
                 }}
                 onGrab={grab}
+                onVolume={(row, id, vol) => {
+                  if (row === "sound") return setVol(id, vol * 100);
+                  keepOnce(`track${id}vol`);
+                  setDraft(null);
+                  setTracks((v) => v.map((x) => (x.id === id ? { ...x, vol } : x)));
+                }}
                 tools={
                   gone !== null && plan.removed[gone] ? (
                     <>
@@ -1700,8 +1774,17 @@ export function AutoCutTab({ open, setOpen, synced, toSync, toast, visible, cap,
                     </>
                   ) : pick?.row === "names" ? (
                     <button onClick={deletePicked}>Delete this name</button>
+                  ) : pick?.row === "sound" && chosen ? (
+                    <>
+                      <label className="tml-loud"><span>Volume of this clip</span><input type="range" min={0} max={200} value={volOf(chosen)} aria-label="Volume of this clip" onChange={(e) => setVol(sel!, +e.target.value)} onDoubleClick={() => setVol(sel!, 100)} /><output>{volOf(chosen)}%, {db(volOf(chosen) / 100)}</output></label>
+                      <button disabled={cuts.length < 2 || cuts.every((c) => volOf(c) === volOf(chosen))} onClick={() => { setVol("all", volOf(chosen)); toast(`All ${cuts.length} clips are at ${volOf(chosen)}% now. Undo brings the old volumes back.`); }}>Same on all clips</button>
+                      <button onClick={() => setVol(sel!, volOf(chosen) ? 0 : 100)}>{volOf(chosen) ? "Silence it" : "Sound on"}</button>
+                      <span className="sep" />
+                      <button onClick={split} title="Shortcut: S">Split here</button>
+                    </>
                   ) : chosenOver || chosenTrack ? (
                     <>
+                      {chosenTrack && <label className="tml-loud"><span>Volume</span><input type="range" min={0} max={200} value={Math.round(chosenTrack.vol * 100)} aria-label="Volume of this sound" onChange={(e) => { keepOnce(`track${chosenTrack.id}vol`); setDraft(null); const vol = +e.target.value / 100; setTracks((v) => v.map((x) => (x.id === chosenTrack.id ? { ...x, vol } : x))); }} /><output>{Math.round(chosenTrack.vol * 100)}%, {db(chosenTrack.vol)}</output></label>}
                       <button onClick={split} title="Shortcut: S">Split here</button>
                       <button onClick={deletePicked} title="Shortcut: Delete">{chosenOver ? "Remove this layer" : "Remove this sound"}</button>
                     </>
@@ -1757,7 +1840,7 @@ function TrackControls({ x, set }: { x: Track; set: (p: Partial<Track>, what: st
     <div className="fxc">
       <div className="fxc-top"><strong title={x.path}>{baseName(x.path)}</strong></div>
       <div className="pj-scroll"><section><h3>Sound</h3>
-        {row("Volume", "vol", 150, 100, "%")}{row("Fades in", "fin", 8, 1, " s")}{row("Fades out", "fout", 8, 1, " s")}
+        {row("Volume", "vol", 200, 100, "%")}{row("Fades in", "fin", 8, 1, " s")}{row("Fades out", "fout", 8, 1, " s")}
         <label className="check"><input type="checkbox" checked={x.duck} onChange={(e) => set({ duck: e.target.checked }, "duck")} /> Goes down while someone speaks (in the export)</label>
       </section></div>
     </div>

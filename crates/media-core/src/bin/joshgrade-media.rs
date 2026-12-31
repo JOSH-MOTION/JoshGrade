@@ -28,7 +28,7 @@ fn main() {
                     keep = edit::keep_without(&sil, info.duration, 0.12);
                     println!("  keep {:?}", keep.iter().map(|s| (s.start * 100.0).round() / 100.0..(s.end * 100.0).round() / 100.0).collect::<Vec<_>>());
                 }
-                clips.push(edit::EditClip { path: p.to_string(), info: Some(info), keep });
+                clips.push(edit::EditClip { path: p.to_string(), info: Some(info), keep, vol: None });
             }
             let opts = edit::ExportOptions { lut: flag("--lut"), ..Default::default() };
             let t = std::time::Instant::now();

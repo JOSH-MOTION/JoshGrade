@@ -1,6 +1,7 @@
 //! Simple video editing: keep parts of clips (trim, cut out, remove silences), join clips
 //! into one video, and grade it with a LUT — all in one ffmpeg pass with progress.
 
+use crate::deliver::{Deliver, Room};
 use crate::ffmpeg::{self, MediaInfo, Tools};
 use crate::Error;
 use serde::{Deserialize, Serialize};
@@ -30,6 +31,9 @@ pub struct EditClip {
     /// Parts to keep (seconds). Empty = the whole clip.
     #[serde(default)]
     pub keep: Vec<Segment>,
+    /// How loud this clip is in the finished video (1 = as it is). None = 1.
+    #[serde(default)]
+    pub vol: Option<f64>,
 }
 
 /// Final loudness for online video.
@@ -77,6 +81,8 @@ pub struct ExportOptions {
     /// Output size; None = the first clip's size.
     pub width: Option<u32>,
     pub height: Option<u32>,
+    /// What to save it as. None = an H.264 video like the first clip.
+    pub deliver: Option<Deliver>,
 }
 
 /// Normalise keep-lists: clamp to the clip, sort, merge overlaps, drop slivers.
@@ -102,26 +108,68 @@ pub fn clean(keep: &[Segment], duration: f64) -> Vec<Segment> {
 
 /// The computer's own video chip, best first. Being in ffmpeg's list says nothing about the
 /// computer, so each is tried on a few real pictures of this size before it is used.
-fn chips() -> &'static [&'static str] {
-    if cfg!(target_os = "macos") {
-        &["h264_videotoolbox"]
-    } else {
-        &["h264_nvenc", "h264_amf", "h264_qsv"]
+fn chips(hevc: bool) -> &'static [&'static str] {
+    match (cfg!(target_os = "macos"), hevc) {
+        (true, false) => &["h264_videotoolbox"],
+        (true, true) => &["hevc_videotoolbox"],
+        (false, false) => &["h264_nvenc", "h264_amf", "h264_qsv"],
+        (false, true) => &["hevc_nvenc", "hevc_amf", "hevc_qsv"],
     }
 }
 
-fn chip_args(enc: &str, w: u32, h: u32, fps: f64) -> Vec<String> {
-    let a: Vec<String> = match enc {
-        "h264_videotoolbox" => {
-            // ~0.2 bits per pixel per frame: visually clean for edited footage.
-            let kbps = ((w as f64 * h as f64 * fps.max(24.0) * 0.2) / 1000.0).clamp(4_000.0, 80_000.0) as u64;
-            return ["-c:v", enc, "-b:v", &format!("{kbps}k"), "-allow_sw", "1", "-profile:v", "high"].map(String::from).to_vec();
-        }
-        "h264_nvenc" => ["-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", "19", "-b:v", "0", "-spatial-aq", "1", "-profile:v", "high"].map(String::from).to_vec(),
-        "h264_amf" => ["-usage", "transcoding", "-quality", "quality", "-rc", "cqp", "-qp_i", "18", "-qp_p", "20", "-profile:v", "high"].map(String::from).to_vec(),
-        _ => ["-preset", "medium", "-global_quality", "19", "-profile:v", "high"].map(String::from).to_vec(),
+/// Room for the picture in kbit/s. High is ~0.2 bits per pixel per frame: visually clean for
+/// edited footage. H.265 needs about 6/10 of what H.264 does. The Export window works out the
+/// size of the file with the same numbers (src/deliver.ts).
+pub fn kbps(room: Room, hevc: bool, w: u32, h: u32, fps: f64) -> f64 {
+    let bits = |b: f64, least: f64| ((w as f64 * h as f64 * fps.max(24.0) * b) / 1000.0).clamp(least, 80_000.0) * if hevc { 0.6 } else { 1.0 };
+    match room {
+        Room::High => bits(0.2, 4_000.0),
+        Room::Medium => bits(0.1, 2_000.0),
+        Room::Small => bits(0.045, 900.0),
+        Room::Mbps(m) => m * 1000.0,
+    }
+}
+
+fn chip_args(enc: &str, room: Room, w: u32, h: u32, fps: f64) -> Vec<String> {
+    let hevc = enc.starts_with("hevc");
+    let k = kbps(room, hevc, w, h, fps);
+    let profile = if hevc { "main" } else { "high" };
+    // a fixed quality for High, Medium and Small; a number of megabits when one was asked for
+    let exact = matches!(room, Room::Mbps(_));
+    let step = match room { Room::Medium => 5, Room::Small => 10, _ => 0 } + if hevc { 2 } else { 0 };
+    let cap = [format!("-maxrate"), format!("{:.0}k", k * 1.5), "-bufsize".into(), format!("{:.0}k", k * 2.0)];
+    let mut a: Vec<String> = match enc {
+        "h264_videotoolbox" | "hevc_videotoolbox" => ["-b:v", &format!("{k:.0}k"), "-allow_sw", "1", "-profile:v", profile].map(String::from).to_vec(),
+        "h264_nvenc" | "hevc_nvenc" if exact => ["-preset", "p5", "-tune", "hq", "-rc", "vbr", "-b:v", &format!("{k:.0}k"), "-spatial-aq", "1", "-profile:v", profile].map(String::from).into_iter().chain(cap).collect(),
+        "h264_nvenc" | "hevc_nvenc" => ["-preset", "p5", "-tune", "hq", "-rc", "vbr", "-cq", &(19 + step).to_string(), "-b:v", "0", "-spatial-aq", "1", "-profile:v", profile].map(String::from).to_vec(),
+        "h264_amf" | "hevc_amf" if exact => ["-usage", "transcoding", "-quality", "quality", "-rc", "vbr_peak", "-b:v", &format!("{k:.0}k"), "-profile:v", profile].map(String::from).into_iter().chain(cap).collect(),
+        "h264_amf" | "hevc_amf" => ["-usage", "transcoding", "-quality", "quality", "-rc", "cqp", "-qp_i", &(18 + step).to_string(), "-qp_p", &(20 + step).to_string(), "-profile:v", profile].map(String::from).to_vec(),
+        _ if exact => ["-preset", "medium", "-b:v", &format!("{k:.0}k"), "-profile:v", profile].map(String::from).into_iter().chain(cap).collect(),
+        _ => ["-preset", "medium", "-global_quality", &(19 + step).to_string(), "-profile:v", profile].map(String::from).to_vec(),
     };
+    if hevc {
+        a.extend(["-tag:v".into(), "hvc1".into()]); // or Apple's players don't open it
+    }
     ["-c:v".to_string(), enc.to_string()].into_iter().chain(a).collect()
+}
+
+/// The processor's own settings: quick when a chip was wanted and there is none, thorough when
+/// the best picture was asked for.
+fn own_args(hevc: bool, room: Room, quick: bool, w: u32, h: u32, fps: f64) -> Vec<String> {
+    let k = kbps(room, hevc, w, h, fps);
+    let crf = match room { Room::Medium => 23, Room::Small => 28, _ => 18 } + if hevc { 2 } else { 0 } - if !quick && room == Room::High { 1 } else { 0 };
+    let mut a: Vec<String> = ["-c:v", if hevc { "libx265" } else { "libx264" }, "-preset", if quick { "veryfast" } else if hevc { "medium" } else { "slow" }].map(String::from).to_vec();
+    match room {
+        Room::Mbps(_) => a.extend(["-b:v".into(), format!("{k:.0}k")]),
+        _ => a.extend(["-crf".into(), crf.to_string()]),
+    }
+    if room != Room::High {
+        a.extend(["-maxrate".into(), format!("{:.0}k", k * 1.5), "-bufsize".into(), format!("{:.0}k", k * 2.0)]);
+    }
+    if hevc {
+        a.extend(["-tag:v".into(), "hvc1".into(), "-x265-params".into(), "log-level=error".into()]);
+    }
+    a
 }
 
 /// Encodes half a second and reads it back: the chip must be there, take this size, and give
@@ -170,24 +218,38 @@ static CHIP_OFF: AtomicBool = AtomicBool::new(false);
 /// H.264 settings for a finished video: the computer's video chip if it has one that works, else
 /// the processor.
 pub fn video_codec(tools: &Tools, w: u32, h: u32, fps: f64) -> Vec<String> {
-    type Known = std::sync::Mutex<Option<std::collections::HashMap<(u32, u32, u64), Option<Vec<String>>>>>;
+    codec(tools, false, Room::High, true, w, h, fps)
+}
+
+/// The picture's arguments for what was chosen in the Export window, with its pixel form.
+pub fn picture_args(tools: &Tools, d: &Deliver, w: u32, h: u32, fps: f64) -> Vec<String> {
+    if d.prores() {
+        // made for cutting again: every picture whole, with more colour than MP4 keeps
+        return ["-c:v", "prores_ks", "-profile:v", if d.format == "prores_hq" { "3" } else { "2" }, "-vendor", "apl0", "-pix_fmt", "yuv422p10le"].map(String::from).to_vec();
+    }
+    let mut a = codec(tools, d.hevc(), d.room(), d.chip, w, h, fps);
+    a.extend(["-pix_fmt".into(), "yuv420p".into()]);
+    a
+}
+
+fn codec(tools: &Tools, hevc: bool, room: Room, chip: bool, w: u32, h: u32, fps: f64) -> Vec<String> {
+    type Known = std::sync::Mutex<Option<std::collections::HashMap<String, Option<Vec<String>>>>>;
     static KNOWN: Known = std::sync::Mutex::new(None);
-    if !CHIP_OFF.load(Ordering::Relaxed) && std::env::var_os("JOSHGRADE_NO_CHIP").is_none() {
-        let key = (w, h, (fps * 1000.0) as u64);
+    if chip && !CHIP_OFF.load(Ordering::Relaxed) && std::env::var_os("JOSHGRADE_NO_CHIP").is_none() {
         let mut known = KNOWN.lock().unwrap_or_else(|e| e.into_inner());
-        let found = known.get_or_insert_with(Default::default).entry(key).or_insert_with(|| {
+        let found = known.get_or_insert_with(Default::default).entry(format!("{hevc} {room:?} {w} {h} {fps:.3}")).or_insert_with(|| {
             let mut cmd = crate::ffmpeg::command(&tools.ffmpeg);
             cmd.args(["-hide_banner", "-encoders"]);
             let list = finishes(cmd, 20).unwrap_or_default();
             let fps = if fps > 1.0 { fps } else { 25.0 };
-            chips().iter().filter(|e| list.contains(&format!(" {e} "))).map(|e| chip_args(e, w, h, fps)).find(|a| chip_works(tools, a, (w, h), fps))
+            chips(hevc).iter().filter(|e| list.contains(&format!(" {e} "))).map(|e| chip_args(e, room, w, h, fps)).find(|a| chip_works(tools, a, (w, h), fps))
         });
         if let Some(a) = found {
             CHIP_USED.store(true, Ordering::Relaxed);
             return a.clone();
         }
     }
-    ["-c:v", "libx264", "-preset", "veryfast", "-crf", "18"].map(String::from).to_vec()
+    own_args(hevc, room, chip, w, h, fps)
 }
 
 /// Runs an export; if it fails while the video chip was in use (a driver giving up half way, or
@@ -227,27 +289,37 @@ fn export_once(tools: &Tools, clips: &[EditClip], opts: &ExportOptions, out: &Pa
         infos.push(info);
     }
     let first = infos.iter().find(|i| i.has_video).ok_or_else(|| Error::Other("Add at least one video.".into()))?;
-    let (w, h) = (opts.width.unwrap_or(first.width).max(16) / 2 * 2, opts.height.unwrap_or(first.height).max(16) / 2 * 2);
-    let fps = if first.fps() > 1.0 { first.fps() } else { 30.0 };
-    let fps_str = if first.fps_num > 0 && first.fps_den > 0 { format!("{}/{}", first.fps_num, first.fps_den) } else { "30".into() };
+    let d = opts.deliver.clone().unwrap_or(Deliver { level: opts.voice.then_some(-14.0), ..Default::default() });
+    let (picture, sound) = (!d.sound_only(), d.has_sound());
+    let (mut w, mut h) = (opts.width.unwrap_or(first.width).max(16), opts.height.unwrap_or(first.height).max(16));
+    if d.short > 0 {
+        // the same shape, another size
+        let k = d.short as f64 / w.min(h) as f64;
+        (w, h) = ((w as f64 * k).round() as u32, (h as f64 * k).round() as u32);
+    }
+    let (w, h) = (w / 2 * 2, h / 2 * 2);
+    let own = if first.fps() > 1.0 && first.fps_den > 0 { (first.fps(), format!("{}/{}", first.fps_num, first.fps_den)) } else { (30.0, "30".into()) };
+    let (fps, fps_str) = d.speed().unwrap_or(own);
 
     let mut graph = String::new();
     let mut parts: Vec<(String, String)> = Vec::new(); // (video label, audio label) in order
     let mut total = 0.0;
+    let mut loud: Vec<(f64, f64, f64)> = Vec::new(); // (from, length, volume) of each clip in the result
     for (i, (c, info)) in clips.iter().zip(&infos).enumerate() {
+        let began = total;
         let segs = clean(&c.keep, info.duration);
         if segs.is_empty() {
             continue;
         }
         let n = segs.len();
-        if info.has_video {
+        if info.has_video && picture {
             graph.push_str(&format!("[{i}:v:0]split={n}"));
             for k in 0..n {
                 graph.push_str(&format!("[sv{i}_{k}]"));
             }
             graph.push(';');
         }
-        if info.has_audio {
+        if info.has_audio && sound {
             let clean = if opts.voice {
                 // listen to a few stretches of the clip rather than all of it
                 let d = info.duration;
@@ -263,13 +335,15 @@ fn export_once(tools: &Tools, clips: &[EditClip], opts: &ExportOptions, out: &Pa
         }
         for (k, s) in segs.iter().enumerate() {
             let (v, a) = (format!("v{i}_{k}"), format!("a{i}_{k}"));
-            if info.has_video {
+            if !picture {
+            } else if info.has_video {
                 let form = crate::tone::of(tools, Path::new(&c.path)).bring(&format!("{w}:{h}:force_original_aspect_ratio=decrease"), &format!("pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps_str},"))?;
                 graph.push_str(&format!("[sv{i}_{k}]trim=start={:.4}:end={:.4},setpts=PTS-STARTPTS,{form}[{v}];", s.start, s.end));
             } else {
                 graph.push_str(&format!("color=c=black:s={w}x{h}:r={fps_str}:d={:.4},format=yuv420p,{}[{v}];", s.len(), crate::tone::TAG));
             }
-            if info.has_audio {
+            if !sound {
+            } else if info.has_audio {
                 // tiny fades so cuts never click
                 let fade = (s.len() / 4.0).min(0.012);
                 graph.push_str(&format!(
@@ -282,22 +356,30 @@ fn export_once(tools: &Tools, clips: &[EditClip], opts: &ExportOptions, out: &Pa
             parts.push((v, a));
             total += s.len();
         }
+        loud.push((began, total - began, c.vol.unwrap_or(1.0)));
     }
     if parts.is_empty() {
         return Err(Error::Other("Nothing left to export: every part was cut.".into()));
     }
     for (v, a) in &parts {
-        graph.push_str(&format!("[{v}][{a}]"));
+        if picture {
+            graph.push_str(&format!("[{v}]"));
+        }
+        if sound {
+            graph.push_str(&format!("[{a}]"));
+        }
     }
-    graph.push_str(&format!("concat=n={}:v=1:a=1[cv][ca]", parts.len()));
-    let vout = if let Some(l) = &opts.lut {
+    graph.push_str(&format!("concat=n={}:v={}:a={}{}{}", parts.len(), picture as u8, sound as u8, if picture { "[cv]" } else { "" }, if sound { "[ca]" } else { "" }));
+    let vout = if let Some(l) = opts.lut.as_ref().filter(|_| picture) {
         graph.push_str(&format!(";[cv]{}[gv]", crate::tone::lut(l)));
         "[gv]"
     } else {
         "[cv]"
     };
-    let aout = if opts.voice {
-        graph.push_str(&format!(";[ca]{LOUDNESS}[va]"));
+    // a clip's own volume comes after levelling, or levelling would undo it
+    let vol = crate::fx::volumes(&loud);
+    let aout = if sound && (d.level.is_some() || vol.is_some()) {
+        graph.push_str(&format!(";[ca]{}{}[va]", d.loudness(), vol.map(|v| format!(",{v}")).unwrap_or_default()));
         "[va]"
     } else {
         "[ca]"
@@ -315,9 +397,15 @@ fn export_once(tools: &Tools, clips: &[EditClip], opts: &ExportOptions, out: &Pa
         cmd.arg("-i").arg(&c.path);
     }
     cmd.arg(if script_flag_new(tools) { "-/filter_complex" } else { "-filter_complex_script" }).arg(&tmp);
-    cmd.args(["-map", vout, "-map", aout]);
-    cmd.args(video_codec(tools, w, h, fps));
-    cmd.args(["-pix_fmt", "yuv420p"]).args(crate::tone::LABEL).args(["-c:a", "aac", "-b:a", "256k", "-movflags", "+faststart"]);
+    if picture {
+        cmd.args(["-map", vout]).args(picture_args(tools, &d, w, h, fps)).args(crate::tone::LABEL);
+    }
+    if sound {
+        cmd.args(["-map", aout]).args(d.sound_args());
+    }
+    if matches!(d.ext(), "mp4" | "mov" | "m4a") {
+        cmd.args(["-movflags", "+faststart"]);
+    }
     cmd.arg(out);
     let r = run_with_progress(cmd, total, cancel, progress);
     let _ = std::fs::remove_file(&tmp);

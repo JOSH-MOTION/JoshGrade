@@ -1,4 +1,5 @@
 import { ReactNode, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { db } from "./deliver";
 import { useThumb } from "./thumbs";
 
 export type TItem = {
@@ -15,6 +16,8 @@ export type TItem = {
   fx?: boolean; // has effects on it
   /** Comes in with a transition of this length. */
   into?: { name: string; len: number };
+  /** Volume (1 = as recorded), drawn as a line that can be pulled up and down. */
+  vol?: number;
 };
 export type TRow = {
   id: string;
@@ -22,7 +25,7 @@ export type TRow = {
   height: number;
   items?: TItem[];
   /** Loudness along the row instead of blocks. */
-  levels?: { perSec: number; data: ArrayLike<number> };
+  levels?: { perSec: number; data: ArrayLike<number>; /** Volume of the whole track. */ vol?: number };
   hint?: string; // shown when the row is empty
   /** Short name of the track, such as V1. */
   tag?: string;
@@ -42,6 +45,7 @@ const label = (t: number, step: number) => {
   return `${h ? `${h}:${String(m).padStart(2, "0")}` : m}:${step < 1 ? s.toFixed(1).padStart(4, "0") : String(Math.round(s)).padStart(2, "0")}`;
 };
 const HEAD = 116; // width of the row names
+const LOUDEST = 2; // the top of a sound block
 export type TApi = { timeAt: (x: number) => number };
 
 /** One picture on a block. */
@@ -63,15 +67,15 @@ const Pics = memo(function Pics({ i, pps, t0, t1, h }: { i: TItem; pps: number; 
   return <>{out}</>;
 });
 
-type Act = { down: (e: React.PointerEvent, row: string, it: TItem) => void; move: (e: React.PointerEvent) => void; up: () => void; open: (row: string, id: number) => void };
+type Act = { down: (e: React.PointerEvent, row: string, it: TItem) => void; move: (e: React.PointerEvent) => void; up: () => void; open: (row: string, id: number) => void; loud: (e: React.PointerEvent, row: string, it: TItem) => void };
 /** The blocks of one row. Drawn again only when they change, not while the video plays. */
-const Blocks = memo(function Blocks({ row, items, pps, t0, t1, chosen, act, h, hot }: { row: string; items: TItem[]; pps: number; t0: number; t1: number; chosen: number | null; act: { current: Act }; h: number; hot: number | null }) {
+const Blocks = memo(function Blocks({ row, items, pps, t0, t1, chosen, act, h, hot }: { row: string; items: TItem[]; pps: number; t0: number; t1: number; chosen: number | null; act: { current: Act }; h: number; hot: number | null; tag?: string }) {
   return (
     <>
       {items.map((i) => i.end > t0 && i.start < t1 && (
         <div
           key={i.id}
-          className={`tml-item ${chosen === i.id ? "on" : ""} ${i.fixed ? "fixed" : ""} ${i.pics ? "pics" : ""} ${hot === i.id ? "hot" : ""}`}
+          className={`tml-item ${chosen === i.id ? "on" : ""} ${i.fixed ? "fixed" : ""} ${i.pics ? "pics" : ""} ${hot === i.id ? "hot" : ""} ${i.vol !== undefined && i.vol <= 0.001 ? "silent" : ""}`}
           data-id={i.id}
           title={i.title ?? i.text}
           style={{ left: HEAD + i.start * pps, width: Math.max(2, (i.end - i.start) * pps - 1), background: i.color }}
@@ -86,6 +90,9 @@ const Blocks = memo(function Blocks({ row, items, pps, t0, t1, chosen, act, h, h
           {i.flag && <i aria-hidden>!</i>}
           {i.fx && <em aria-label="Has effects">fx</em>}
           <span>{i.text}</span>
+          {i.vol !== undefined && (i.end - i.start) * pps > 5 && (
+            <div className="tml-vol" style={{ top: `clamp(2px, ${((1 - i.vol / LOUDEST) * 100).toFixed(1)}%, calc(100% - 2px))` }} title={`Volume ${Math.round(i.vol * 100)}%, ${db(i.vol)}. Pull it up or down.`} onPointerDown={(e) => act.current.loud(e, row, i)} onPointerMove={(e) => act.current.move(e)} onPointerUp={() => act.current.up()} onPointerCancel={() => act.current.up()} onDoubleClick={(e) => e.stopPropagation()} />
+          )}
         </div>
       ))}
     </>
@@ -96,7 +103,7 @@ const Blocks = memo(function Blocks({ row, items, pps, t0, t1, chosen, act, h, h
  * An editing timeline: rows of blocks that can be dragged and trimmed, a ruler to scrub, and a
  * playhead. It knows nothing about captions or cameras; the tab that uses it decides what a drag means.
  */
-export function Timeline({ length, now, playing, rows, marks = [], sel, onSelect, onSeek, onGrab, onOpen, tools, razor, onRazor, snapping = true, notes = [], onNote, api, hot = null }: {
+export function Timeline({ length, now, playing, rows, marks = [], sel, onSelect, onSeek, onGrab, onVolume, onOpen, tools, razor, onRazor, snapping = true, notes = [], onNote, api, hot = null }: {
   length: number;
   /** Where the playhead is; read on every screen refresh. */
   now: () => number;
@@ -108,6 +115,8 @@ export function Timeline({ length, now, playing, rows, marks = [], sel, onSelect
   onSeek: (t: number) => void;
   /** A block (or an edge of it) dragged `d` seconds from where it was; `done` on release. */
   onGrab: (row: string, id: number, how: "move" | "start" | "end", d: number, done: boolean) => void;
+  /** The volume line of a block was pulled to here. */
+  onVolume?: (row: string, id: number, vol: number, done: boolean) => void;
   onOpen?: (row: string, id: number) => void;
   tools?: ReactNode;
   /** The cutting tool is chosen: a click on a block cuts it there. */
@@ -209,14 +218,19 @@ export function Timeline({ length, now, playing, rows, marks = [], sel, onSelect
       const g = c.getContext("2d")!;
       g.clearRect(0, 0, w, h);
       g.fillStyle = "#6f8fb5";
-      const { perSec, data } = r.levels;
+      const { perSec, data, vol = 1 } = r.levels;
+      const items = r.items ?? [];
+      let k0 = 0;
       for (let x = 0; x < w; x++) {
+        const at = (left + x / k) / pps;
+        while (k0 < items.length - 1 && at >= items[k0].end) k0++;
+        const gain = vol * (items[k0]?.vol ?? 1);
         const a = Math.floor(((left + x / k) / pps) * perSec);
         const b = Math.max(a + 1, Math.floor(((left + (x + 1) / k) / pps) * perSec));
         let v = 0;
         for (let i = a; i < b && i < data.length; i++) v = Math.max(v, data[i]);
         if (a >= data.length) break;
-        const y = Math.max(1, Math.sqrt(Math.min(1, v)) * h);
+        const y = Math.max(1, Math.min(1, Math.sqrt(Math.min(1, v)) * gain) * h);
         g.fillRect(x, (h - y) / 2, 1, y);
       }
     }
@@ -246,9 +260,28 @@ export function Timeline({ length, now, playing, rows, marks = [], sel, onSelect
     onSelect({ row, id: it.id });
     if (!it.fixed) e.currentTarget.setPointerCapture(e.pointerId);
   };
+  const pull = useRef<{ row: string; id: number; y: number; h: number; vol: number; now: number; on: boolean } | null>(null);
+  const [said, setSaid] = useState<{ x: number; y: number; vol: number } | null>(null);
+  const loud = (e: React.PointerEvent, row: string, it: TItem) => {
+    if (e.button || razor) return;
+    e.stopPropagation();
+    pull.current = { row, id: it.id, y: e.clientY, h: e.currentTarget.parentElement!.getBoundingClientRect().height, vol: it.vol!, now: it.vol!, on: false };
+    e.currentTarget.setPointerCapture(e.pointerId);
+    if (sel?.row !== row || sel.id !== it.id) onSelect({ row, id: it.id });
+  };
   const move = (e: React.PointerEvent) => {
+    const p = pull.current;
+    if (p) {
+      if (!(e.buttons & 1) || (!p.on && Math.abs(e.clientY - p.y) < 2)) return;
+      p.on = true;
+      let v = p.vol + ((p.y - e.clientY) / p.h) * LOUDEST * (e.shiftKey ? 0.2 : 1);
+      if (!e.shiftKey && Math.abs(v - 1) < 0.05) v = 1; // catches on "as recorded"
+      p.now = Math.round(Math.min(LOUDEST, Math.max(0, v)) * 100) / 100;
+      setSaid({ x: e.clientX, y: e.clientY, vol: p.now });
+      return onVolume?.(p.row, p.id, p.now, false);
+    }
     const g = drag.current;
-    if (!g || !(e.buttons & 1)) return;
+    if (!g || !(e.buttons & 1) || e.currentTarget.classList.contains("fixed")) return;
     if (!g.on && Math.abs(e.clientX - g.x) < 3) return;
     g.on = true;
     const [d, at] = near(e, (e.clientX - g.x) / pps);
@@ -257,14 +290,21 @@ export function Timeline({ length, now, playing, rows, marks = [], sel, onSelect
     onGrab(g.row, g.id, g.how, d, false);
   };
   const up = () => {
+    const p = pull.current;
+    if (p) {
+      pull.current = null;
+      setSaid(null);
+      if (p.on) onVolume?.(p.row, p.id, p.now, true);
+      return;
+    }
     const g = drag.current;
     drag.current = null;
     setSnap(null);
-    if (g?.on) onGrab(g.row, g.id, g.how, g.d, true);
+    if (g?.on && !(rows.find((r) => r.id === g.row)?.items?.find((i) => i.id === g.id)?.fixed)) onGrab(g.row, g.id, g.how, g.d, true);
   };
 
   const act = useRef<Act>(null!);
-  act.current = { down, move, up, open: (row, id) => onOpen?.(row, id) };
+  act.current = { down, move, up, open: (row, id) => onOpen?.(row, id), loud };
 
   const along = (x: number) => x - box.current!.getBoundingClientRect().left - HEAD + box.current!.scrollLeft;
   if (api) api.current = { timeAt: (x) => Math.max(0, along(x) / pps) };
@@ -323,6 +363,7 @@ export function Timeline({ length, now, playing, rows, marks = [], sel, onSelect
               ))}
             </div>
           ))}
+          {said && <div className="tml-said" style={{ left: said.x + 14, top: said.y - 30 }}>{Math.round(said.vol * 100)}%, {db(said.vol)}</div>}
           {snap !== null && <div className="tml-snap" style={{ left: HEAD + snap * pps }} />}
           <div className="tml-head" ref={head} style={{ left: HEAD }} />
         </div>

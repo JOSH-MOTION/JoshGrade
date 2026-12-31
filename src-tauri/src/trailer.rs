@@ -129,7 +129,7 @@ fn prepare(t: &Tools, spec: &mut Spec, grade: &Option<Settings>) -> Result<(), S
         }
     }
     if let (Some(g), None) = (grade, &spec.lut) {
-        let clips: Vec<EditClip> = spec.lines.iter().map(|l| EditClip { path: l.path.clone(), info: None, keep: vec![Segment { start: l.start, end: l.end }] }).collect();
+        let clips: Vec<EditClip> = spec.lines.iter().map(|l| EditClip { path: l.path.clone(), info: None, keep: vec![Segment { start: l.start, end: l.end }], vol: None }).collect();
         spec.lut = Some(jobs::video_lut(t, &clips, g)?.to_string_lossy().into_owned());
     }
     Ok(())

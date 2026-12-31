@@ -1,15 +1,19 @@
 import { useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
-import { Entry, listProjects, newProject, onAsk, onSay, openAsked, openProject, saveProject, saveProjectAs, useProject } from "./project";
+import { keys } from "./keys";
+import { Entry, listProjects, newProject, onAsk, onSay, openAsked, openProject, say, saveProject, saveProjectAs, useProject } from "./project";
 
-const mac = /Mac/.test(navigator.platform || navigator.userAgent);
-const keys = (k: string, shift = false) => (mac ? `${shift ? "⇧" : ""}⌘${k}` : `Ctrl+${shift ? "Shift+" : ""}${k}`);
 function when(ms: number) {
   const d = new Date(ms);
   const day = (x: Date) => new Date(x.getFullYear(), x.getMonth(), x.getDate()).getTime();
   const ago = Math.round((day(new Date()) - day(d)) / 86400000);
   const t = d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   return ago === 0 ? `Today ${t}` : ago === 1 ? `Yesterday ${t}` : d.toLocaleDateString([], { day: "numeric", month: "short", ...(d.getFullYear() === new Date().getFullYear() ? {} : { year: "numeric" }) });
+}
+
+/** The tab on the screen opens its Export window. */
+function startExport() {
+  if (window.dispatchEvent(new Event("jg-export", { cancelable: true }))) say({ text: "Open a video in Timeline or Edit first, then export it from there." });
 }
 
 /** The File menu and the name of the open project, in the bar at the top. */
@@ -63,6 +67,8 @@ export function FileMenu() {
           {item("Save", saveProject, keys("S"))}
           {item("Save as…", saveProjectAs, keys("S", true))}
           <hr />
+          {item("Export…", startExport, keys("E"))}
+          <hr />
           <h4>Previous projects</h4>
           {list && !kept.length && <p>Projects you save show up here.</p>}
           <div className="file-list">{kept.map((e) => <div key={e.path}>{item(e.name, () => openProject(e), e.path === p.path ? "Open now" : when(e.when), { title: e.path, off: e.path === p.path })}</div>)}</div>
@@ -98,11 +104,11 @@ export function ProjectDesk() {
     }
     const key = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey) || e.altKey) return;
-      const act = { s: e.shiftKey ? saveProjectAs : saveProject, n: e.shiftKey ? null : newProject, o: e.shiftKey ? null : () => openProject() }[e.key.toLowerCase()];
+      const act = { s: e.shiftKey ? saveProjectAs : saveProject, n: e.shiftKey ? null : newProject, o: e.shiftKey ? null : () => openProject(), e: e.shiftKey ? null : startExport }[e.key.toLowerCase()];
       if (!act) return;
       e.preventDefault();
       e.stopPropagation();
-      if (!e.repeat && !document.querySelector(".ask-save")) void act();
+      if (!e.repeat && !document.querySelector(".modal-veil")) void act();
     };
     window.addEventListener("keydown", key, true);
     const un = listen("open-project", () => void openAsked());

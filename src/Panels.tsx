@@ -1,6 +1,7 @@
 import { ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { carry } from "./drag";
+import { db } from "./deliver";
 import { EFFECTS, Fx, Into, MOTION, TRANSITIONS, VOLUME, effect, newFx, value } from "./fx";
 import { FitFrame, PreviewNote, usePlayer, usePreviewSource } from "./preview";
 import { useThumb } from "./thumbs";
@@ -219,10 +220,10 @@ const Slide = ({ p, v, set }: { p: P; v: number; set: (v: number) => void }) => 
   </label>
 );
 /** What is on the chosen clip, with everything that can be changed. */
-export function EffectControls({ name, fx, set, into, setInto, sound, picture, canCopy, onCopy, onPaste, onAll }: {
+export function EffectControls({ name, fx, set, into, setInto, sound, soundFirst, soundMore, picture, canCopy, onCopy, onPaste, onAll }: {
   name: string | null; fx: Fx[]; set: (fx: Fx[], what: string) => void;
   into?: Into | null; setInto?: (i: Into | null, what: string) => void;
-  sound: boolean; picture: boolean; canCopy: boolean; onCopy: () => void; onPaste?: () => void; onAll?: () => void;
+  sound: boolean; /** The sound was clicked, not the picture. */ soundFirst?: boolean; soundMore?: ReactNode; picture: boolean; canCopy: boolean; onCopy: () => void; onPaste?: () => void; onAll?: () => void;
 }) {
   if (name === null) return <div className="mon-empty"><p>Choose a clip on the timeline to see and change what is on it.</p></div>;
   const put = (id: string, k: string, v: number, def: number) => {
@@ -231,18 +232,21 @@ export function EffectControls({ name, fx, set, into, setInto, sound, picture, c
     if (v === def) delete p[k];
     set(had ? (Object.keys(p).length ? fx.map((f) => (f === had ? { ...f, p } : f)) : fx.filter((f) => f !== had)) : v === def ? fx : [...fx, { id, p }], `${id}.${k}`);
   };
+  const vol = value(fx, "volume", "vol", 100);
+  const loud = sound && <section><h3>Sound <em>{db(vol / 100)}</em></h3><Slide p={VOLUME} v={vol} set={(v) => put("volume", "vol", v, 100)} />{soundMore}</section>;
   const own = fx.map((f, i) => ({ f, i, e: effect(f.id) })).filter((x) => x.e);
   return (
     <div className="fxc">
       <div className="fxc-top"><strong title={name}>{name}</strong><button disabled={!canCopy} onClick={onCopy}>Copy</button>{onPaste && <button onClick={onPaste}>Paste</button>}{onAll && <button disabled={!canCopy} onClick={onAll} title="Put the same effects on every shot">Use on all</button>}</div>
       <div className="pj-scroll">
+        {soundFirst && loud}
         {picture && (
           <section><h3>Motion {fx.some((f) => f.id === "motion") && <button className="link" onClick={() => set(fx.filter((f) => f.id !== "motion"), "motion")}>Reset</button>}</h3>
             {MOTION.map((p) => <Slide key={p.k} p={p} v={value(fx, "motion", p.k, p.def)} set={(v) => put("motion", p.k, v, p.def)} />)}
             <label className="check"><input type="checkbox" checked={!!value(fx, "motion", "fit", 0)} onChange={(e) => put("motion", "fit", e.target.checked ? 1 : 0, 0)} /> Show the whole picture (black at the sides)</label>
           </section>
         )}
-        {sound && <section><h3>Sound</h3><Slide p={VOLUME} v={value(fx, "volume", "vol", 100)} set={(v) => put("volume", "vol", v, 100)} /></section>}
+        {!soundFirst && loud}
         {setInto && into !== undefined && (
           <section><h3>Transition in</h3>
             <label className="fx-row"><span>Kind</span>

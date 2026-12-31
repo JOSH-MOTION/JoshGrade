@@ -68,7 +68,7 @@ fn every_long_job_stops_when_asked() {
     };
     let mut quiet = |_: f32| {};
     try_it("burn captions", 900, &mut |o, c| captions::burn_template(&t, &clip, &cues(), &style, None, o, c, &mut quiet).map(drop));
-    try_it("edit export", 900, &mut |o, c| edit::export(&t, &[EditClip { path: path.clone(), info: Some(info.clone()), keep: vec![] }], &ExportOptions::default(), &o.join("x.mp4"), c, |_| {}).map(drop));
+    try_it("edit export", 900, &mut |o, c| edit::export(&t, &[EditClip { path: path.clone(), info: Some(info.clone()), keep: vec![], vol: None }], &ExportOptions::default(), &o.join("x.mp4"), c, |_| {}).map(drop));
     try_it("timeline export", 900, &mut |o, c| multicam::render(&t, &scene, &spec(serde_json::json!({})), None, &o.join("x.mp4"), c, &mut quiet).map(drop));
     try_it("captions for premiere", 900, &mut |o, c| multicam::clear_video(&t, &media_core::templates::to_ass(&cues(), media_core::templates::template("karaoke").unwrap(), &media_core::templates::RenderOpts { width: 1920, height: 1080, scale: 1.0, position: String::new() }), (1920, 1080), "25/1", 6000, true, None, &o.join("x.mov"), c, &mut quiet).map(drop));
     try_it("trailer", 900, &mut |o, c| trailer::render(&t, &trailer_spec, None, &o.join("x.mp4"), c, &mut quiet).map(drop));

@@ -18,7 +18,7 @@ pub struct Op {
 }
 
 impl Op {
-    fn n(&self, i: usize, or: f64) -> f64 {
+    pub(crate) fn n(&self, i: usize, or: f64) -> f64 {
         self.v.get(i).copied().filter(|x| x.is_finite()).unwrap_or(or)
     }
 }
@@ -219,14 +219,15 @@ pub fn sound(ops: &[Op]) -> String {
     s
 }
 
+/// Keeps sound that was made louder from breaking up.
+const CEILING: &str = "alimiter=limit=0.89:level=0:latency=1";
+
 /// Volume and fades of the shots, over the finished (levelled) sound. None = nothing to do.
 pub fn volume(shots: &[(f64, f64, &[Op])]) -> Option<String> {
+    let loud: Vec<(f64, f64, f64)> = shots.iter().map(|(a, len, ops)| (*a, *len, find(ops, "vol").map_or(1.0, |o| o.n(0, 1.0)))).collect();
     let mut e = String::new();
     for (a, len, ops) in shots {
         let b = a + len;
-        if let Some(g) = find(ops, "vol").map(|o| o.n(0, 1.0).clamp(0.0, 4.0)).filter(|g| (g - 1.0).abs() > 1e-3) {
-            let _ = write!(e, "*(1+gte(t,{a:.4})*lt(t,{b:.4})*({:.4}))", g - 1.0);
-        }
         if let Some(o) = find(ops, "afade") {
             let (i, u) = (o.n(0, 0.0).min(*len), o.n(1, 0.0).min(*len));
             if i > 0.0 {
@@ -237,7 +238,34 @@ pub fn volume(shots: &[(f64, f64, &[Op])]) -> Option<String> {
             }
         }
     }
-    (!e.is_empty()).then(|| format!("asetnsamples=n=480:p=0,volume=eval=frame:volume='1{e}',alimiter=limit=0.89:level=0:latency=1"))
+    let fades = (!e.is_empty()).then(|| format!("asetnsamples=n=480:p=0,volume=eval=frame:volume='1{e}'"));
+    match (volumes(&loud), fades) {
+        (Some(v), Some(f)) => Some(format!("{f},{v}")),
+        (None, Some(f)) => Some(format!("{f},{CEILING}")),
+        (v, None) => v,
+    }
+}
+
+/// The volume of each stretch (from, length, volume) of a sound. None = nothing to do.
+pub fn volumes(loud: &[(f64, f64, f64)]) -> Option<String> {
+    // neighbours that are as loud as each other are one stretch: a long video has hundreds of shots
+    let mut v: Vec<(f64, f64, f64)> = Vec::new();
+    for (a, len, g) in loud {
+        let g = if g.is_finite() { g.clamp(0.0, 4.0) } else { 1.0 };
+        match v.last_mut() {
+            Some(l) if (l.2 - g).abs() < 1e-3 => l.1 = a + len,
+            _ => v.push((*a, a + len, g)),
+        }
+    }
+    if v.iter().all(|x| (x.2 - 1.0).abs() < 1e-3) {
+        return None;
+    }
+    if v.len() == 1 {
+        return Some(format!("volume={:.4},{CEILING}", v[0].2));
+    }
+    // (sums, not products: every stretch adds what it differs from 1)
+    let e: String = v.iter().filter(|x| (x.2 - 1.0).abs() >= 1e-3).map(|(a, b, g)| format!("+gte(t,{a:.4})*lt(t,{b:.4})*({:.4})", g - 1.0)).collect();
+    Some(format!("asetnsamples=n=480:p=0,volume=eval=frame:volume='1{e}',{CEILING}"))
 }
 
 /// The ffmpeg name of a transition the app offers.

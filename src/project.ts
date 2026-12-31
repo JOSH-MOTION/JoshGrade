@@ -145,6 +145,7 @@ export async function startProject() {
 type Say = { text: string; bad?: boolean } | null;
 let sayTo: (s: Say) => void = () => {};
 export const onSay = (f: (s: Say) => void) => void (sayTo = f);
+export const say = (s: Say) => sayTo(s);
 type Answer = "save" | "no" | "cancel";
 let askTo: (name: string, answer: (a: Answer) => void) => void = (_, a) => a("cancel");
 export const onAsk = (f: typeof askTo) => void (askTo = f);
