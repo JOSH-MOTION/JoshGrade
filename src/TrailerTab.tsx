@@ -1,3 +1,4 @@
+import { saved, useKept } from "./work";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -30,7 +31,6 @@ const fmt = (t: number) => {
 const LEAD = 0.12;
 const TAIL = 0.4;
 const MEDIA = ["mov", "webm", "mp4", "mkv", "png", "webp", "jpg", "jpeg"];
-const KEY = "joshgrade-trailer";
 
 type Saved = { lines: Line[]; opts: Opts };
 type Opts = {
@@ -42,13 +42,8 @@ const FRESH: Opts = {
   darken: 0.3, bars: false, grade: false, look: "natural", strength: 1, auto: true, overlays: [], wide: true, alsoTall: true, seconds: 45, lowers: [],
 };
 function load(): Saved {
-  try {
-    const s = JSON.parse(localStorage.getItem(KEY) ?? "null");
-    if (s && Array.isArray(s.lines)) return { lines: s.lines, opts: { ...FRESH, ...s.opts } };
-  } catch {
-    /* start fresh */
-  }
-  return { lines: [], opts: FRESH };
+  const s = saved<Saved>("trailer");
+  return s && Array.isArray(s.lines) ? { lines: s.lines, opts: { ...FRESH, ...s.opts } } : { lines: [], opts: FRESH };
 }
 
 export function TrailerTab({ items, setItems, templates, models, transcribe, transcripts, run, needEngine, toast, addVideos, visible }: {
@@ -83,13 +78,7 @@ export function TrailerTab({ items, setItems, templates, models, transcribe, tra
   const vref = useRef<HTMLVideoElement>(null);
   const nextId = useRef(Math.max(0, ...first.current.lines.map((l) => l.id)) + 1);
 
-  useEffect(() => {
-    try {
-      localStorage.setItem(KEY, JSON.stringify({ lines, opts: o }));
-    } catch {
-      /* not saved this time */
-    }
-  }, [lines, o]);
+  useKept("trailer", { lines, opts: o }, [lines, o]);
   useEffect(() => {
     invoke<Look[]>("list_looks").then((l) => setLooks(l ?? [])).catch(() => {});
     const un = listen<number>("draft-progress", (e) => setDraft((d) => d && !d.url ? { ...d, p: e.payload } : d));

@@ -70,10 +70,11 @@ if not os.path.exists(V + "/sermon.webm"):  # the test browser has no H.264
 checks = []
 def ok(n, c, x=""):
     checks.append(bool(c)); print("PASS" if c else "FAIL", n, x)
+KEEPS = """;(()=>{const t=window.__TAURI_INTERNALS__,f=t.invoke;t.kept={};t.invoke=async(c,a,...r)=>{if(c==='work_save'){t.kept[a.key]=a.json;return null}return f(c,a,...r)}})();"""
 with sync_playwright() as p:
     b = p.chromium.launch(args=["--autoplay-policy=no-user-gesture-required"]); pg = b.new_page(viewport={"width": 1440, "height": 900})
     errs = []; pg.on("pageerror", lambda e: errs.append(str(e)))
-    pg.expose_function("engine", engine); pg.add_init_script(MOCK); pg.goto("http://localhost:4173/"); time.sleep(1.5)
+    pg.expose_function("engine", engine); pg.add_init_script(MOCK + KEEPS); pg.goto("http://localhost:4173/"); time.sleep(1.5)
     pg.get_by_role("button", name="Video", exact=True).or_(pg.get_by_role("tab", name="Video", exact=True)).or_(pg.get_by_role("radio", name="Video", exact=True)).first.click()
     pg.get_by_role("tab", name="Trailer").click(); pg.screenshot(path=V + "/ui1.png")
     pg.locator(".video-app .empty-actions button").click(); time.sleep(1)
@@ -86,7 +87,7 @@ with sync_playwright() as p:
     st = pg.evaluate("[document.querySelector('.tr-frame video').currentTime,[...document.querySelectorAll('.tr-frame .kinetic text')].map(t=>t.textContent)]"); ok("live titles while playing", len(st[1]) >= 2, st)
     pg.screenshot(path=V + "/ui2.png")
     box = pg.evaluate("""(()=>{const f=document.querySelector('.tr-frame').getBoundingClientRect();return [...document.querySelectorAll('.tr-frame .kinetic text')].map(t=>{const b=t.getBoundingClientRect();return [(b.left-f.left)/f.width,(b.right-f.left)/f.width]})})()""")
-    lines = json.loads(pg.evaluate("localStorage.getItem('joshgrade-trailer')"))["lines"]; ok("trailer is remembered", len(lines) == n)
+    lines = json.loads((time.sleep(1), pg.evaluate("window.__TAURI_INTERNALS__.kept.trailer"))[1])["lines"]; ok("trailer is remembered", len(lines) == n)
     # the exported frame at the same moment: the words must sit in the same place
     from PIL import Image; import numpy as np
     spec = dict(lines=[{**{k: lines[2][k] for k in ("start", "end", "text", "words")}, "path": V + "/black.mp4"}], style="sermon-impact", scale=1, position="lower", darken=0)
@@ -122,7 +123,7 @@ with sync_playwright() as p:
         x, y = (r[0] + r[1]) / 2, (r[2] + r[3]) / 2; pg.mouse.move(x, y); pg.mouse.down(); pg.mouse.move(x + dx / 2, y + dy / 2); pg.mouse.move(x + dx, y + dy); pg.mouse.up(); time.sleep(.8)
     pg.get_by_role("button", name="Wide 16:9").click(); time.sleep(.6); pg.get_by_role("button", name="Play line 3").click(); pg.wait_for_function("document.querySelectorAll('.tr-frame .kinetic text').length>=2", timeout=9000)
     pg.evaluate("document.querySelector('.tr-frame video').pause()"); time.sleep(.3); drag(".tr-frame .kinetic text", -150, -90); pg.screenshot(path=V + "/ui6.png")
-    pos = json.loads(pg.evaluate("localStorage.getItem('joshgrade-trailer')"))["opts"]["position"]; ok("dragged position kept", re.match(r"0\.\d+,0\.\d+$", pos), pos)
+    pos = json.loads((time.sleep(1), pg.evaluate("window.__TAURI_INTERNALS__.kept.trailer"))[1])["opts"]["position"]; ok("dragged position kept", re.match(r"0\.\d+,0\.\d+$", pos), pos)
     where = pg.evaluate("(()=>{const f=document.querySelector('.tr-frame').getBoundingClientRect();const r=[...document.querySelectorAll('.tr-frame .kinetic text')].map(e=>e.getBoundingClientRect());return [(Math.min(...r.map(x=>x.left))+Math.max(...r.map(x=>x.right)))/2/1-f.left,f.width]})()")
     run("render", tmp({**spec, "position": pos}), V + "/cmp2.mp4"); subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-ss", f"{at:.3f}", "-i", V + "/cmp2.mp4", "-frames:v", "1", V + "/cmp2.png"], check=True)
     im = np.asarray(Image.open(V + "/cmp2.png").convert("L")); xs = np.where((im > 150).any(0))[0] / im.shape[1]; ok("export puts them there", abs((xs[0] + xs[-1]) / 2 - where[0] / where[1]) < .02, f"{(xs[0]+xs[-1])/2:.3f} {where[0]/where[1]:.3f}")

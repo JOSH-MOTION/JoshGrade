@@ -10,7 +10,8 @@ import { CurveEditor, Curves, freshCurves } from "./CurveEditor";
 import { Crop, cropActive, cropToAspect, fitCrop, freshCrop, Viewer } from "./Viewer";
 import { type Spot, type SpotKind } from "./Spots";
 import { GpuGrade } from "./Gpu";
-import { soon } from "./work";
+import { hold, missingFiles, setPart, soon } from "./work";
+import { isProject, openProject, photoPart } from "./project";
 import { GradeWheel, type Wheel } from "./GradeWheel";
 import { Brush, KINDS, Mask, MaskAdjust, MaskKind, freshMaskAdjust, isAi, newMask } from "./Masks";
 
@@ -665,6 +666,8 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
   // ---------- adding photos
   const addPaths = useCallback(
     async (paths: string[], quiet = false) => {
+      const project = paths.find(isProject);
+      if (project && !quiet) return void openProject(project);
       const { photos: found, skipped } = await invoke<{ photos: string[]; skipped: string[] }>("collect_photos", { paths });
       if (quiet && found.length === 0) return;
       if (found.length === 0) {
@@ -685,6 +688,7 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
 
   // ---------- catalog: edits, ratings and snapshots survive closing the app
   const catalogReady = useRef(false);
+  const away = useRef<string[]>([]);
   const pendingSel = useRef<string | null>(null);
   useEffect(() => {
     invoke<string | null>("catalog_load")
@@ -697,7 +701,15 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
         if (c.lastUsed) setLastUsed({ ...normalize(c.lastUsed), auto: c.v >= 2 ? c.lastUsed.auto : false });
         if (Array.isArray(c.photos) && c.photos.length) {
           pendingSel.current = c.selected ?? null;
+          away.current = c.photos;
           addPaths(c.photos, true);
+          // photos on a drive that isn't plugged in stay in the project and come back with the drive
+          missingFiles(c.photos).then(async (m) => {
+            const dirs = new Set(m.length ? await missingFiles(m.map(dirName)) : []);
+            away.current = m.filter((p) => dirs.has(dirName(p)));
+            const n = away.current.length;
+            if (n) setToast({ text: `${n} photo${n === 1 ? "" : "s"} can't be reached (${dirName(away.current[0])}). Plug the drive in and open JoshGrade again. Nothing is lost.` });
+          });
         }
       })
       .catch(() => {})
@@ -714,9 +726,10 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
   useEffect(() => {
     if (!catalogReady.current) return;
     soon("photos", () => {
-      const keep = new Set(photos.map((p) => p.path));
+      const paths = [...new Set([...photos.map((p) => p.path), ...away.current])];
       // keep edits for photos that were removed from the list too (they come back if re-added)
-      const json = JSON.stringify({ v: 2, photos: photos.map((p) => p.path), selected: current?.path ?? null, settings: settingsMap, marks, snapshots, lastUsed, n: keep.size });
+      const json = JSON.stringify({ v: 2, photos: paths, selected: current?.path ?? null, settings: settingsMap, marks, snapshots, lastUsed, n: paths.length });
+      setPart("photos", photoPart(json));
       return invoke("catalog_save", { json });
     }, 1200);
   }, [photos.length, current?.path, settingsMap, marks, snapshots, lastUsed]);
@@ -1014,6 +1027,8 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
     };
   }, [photos.length]);
 
+  useEffect(() => hold("photos", batch?.running ? "Photos are still being exported. Wait for them, or stop the export first." : null), [batch?.running]);
+
   // ---------- actions
   const removePhoto = (i: number) => {
     setPhotos((p) => p.filter((_, j) => j !== i));
@@ -1105,7 +1120,6 @@ export default function App({ modeSwitch, active = true }: { modeSwitch?: ReactN
   return (
     <div className={`app ${dragOver ? "drag-over" : ""} ${layout.left ? "panel-left" : ""} ${layout.strip ? "" : "no-strip"} ${layout.panel ? "" : "no-panel"}`} style={active ? gridStyle : { display: "none" }}>
       <header className="titlebar" data-tauri-drag-region>
-        <span className="brand" data-tauri-drag-region>JoshGrade</span>
         {modeSwitch}
         <div className="title-actions">
           <span className="layout-btns" role="group" aria-label="Panels">

@@ -2,7 +2,7 @@ import { Word } from "./captionEdit";
 
 /** Finished captions, remembered on this computer for each video (the newest dozen). */
 type Kept = { language: string; duration: number; words: Word[] };
-const KEY = "joshgrade-captions:";
+export const KEY = "joshgrade-captions:";
 const id = (path: string, d: number) => `${KEY}${path}|${d.toFixed(2)}`;
 
 export function loadCaptions(path: string, duration: number): Kept | null {

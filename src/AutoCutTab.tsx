@@ -44,21 +44,12 @@ const fmt = (t: number) => {
 const CAMS = ["#4f86d9", "#d98a3d", "#57a773", "#a86bd1", "#c9564f", "#5bb3b8"];
 const camColor = (c: number) => CAMS[c % CAMS.length];
 const LONG = 45 * 60;
-const KEEP = "joshgrade-timeline";
 const EPS = 1e-3;
 const isPhoto = (p: string) => /\.(jpe?g|png|webp|bmp|tiff?)$/i.test(p);
 const PHOTO_ROOM = 600; // seconds a picture can be stretched to
 let lastId = Date.now();
 const newId = () => ++lastId;
-const kept = (): Kept | null => {
-  const k = saved<Kept>("timeline");
-  if (k) return k;
-  try {
-    return JSON.parse(localStorage.getItem(KEEP) ?? "null"); // where 0.5.0 kept it
-  } catch {
-    return null;
-  }
-};
+const kept = () => saved<Kept>("timeline");
 /** What was open last time comes back by itself, unless it was closed on purpose. */
 const begun = { read: false, k: null as Kept | null };
 export const lastOpen = (): Opened | null => {

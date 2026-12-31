@@ -45,6 +45,8 @@ main() {
     cp -R "$NEW" "$DEST/"
   fi
   xattr -dr com.apple.quarantine "$DEST/$APPNAME" 2>/dev/null || true
+  # so that double-clicking a .joshgrade project opens it
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$DEST/$APPNAME" >/dev/null 2>&1 || true
 
   say "Done! JoshGrade $VERSION is in $DEST."
   open "$DEST/$APPNAME"

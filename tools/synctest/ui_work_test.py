@@ -36,7 +36,7 @@ with sync_playwright() as p:
     ok("no colour work until asked", not pg.evaluate("window.graded"), COUNT.get("cut_graded_frame"))
     # Cmd/Ctrl+S
     pg.get_by_label("Name", exact=True).count() or pg.locator(".tml-names .tml-item").first.click()
-    pg.get_by_label("Name", exact=True).fill("Prophet Mensah"); pg.keyboard.press("Control+s"); pg.wait_for_selector(".saved-note"); ok("Ctrl+S says Saved, and it is", pg.locator(".saved-note").inner_text() == "Saved" and "Prophet Mensah" in WORK["timeline"]); pg.screenshot(path=OUT + "/w1.png")
+    pg.get_by_label("Name", exact=True).fill("Prophet Mensah"); pg.keyboard.press("Control+s"); pg.wait_for_selector(".saved-note"); ok("Ctrl+S says Saved, and it is", pg.locator(".saved-note").inner_text().startswith("Saved “") and "Prophet Mensah" in WORK["timeline"], pg.locator(".saved-note").inner_text()); pg.screenshot(path=OUT + "/w1.png")
     ok("S after Ctrl did not split a shot", n("picture") == want[0])
     # play across the cut
     go(5.5); time.sleep(.6); pg.evaluate("seeks=0"); pg.locator(".program .etl-tools").get_by_role("button", name="Play", exact=True).click(); T = []

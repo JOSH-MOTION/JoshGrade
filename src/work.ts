@@ -13,7 +13,38 @@ export async function openWork() {
   } catch {
     files = {}; // nothing kept yet
   }
+  // where 0.5 and 0.6 kept these two; moved, so that a new project really starts empty
+  for (const [key, was] of [["timeline", "joshgrade-timeline"], ["trailer", "joshgrade-trailer"]]) {
+    try {
+      const old = localStorage.getItem(was);
+      if (!old) continue;
+      if (!files[key]) {
+        await invoke("work_save", { key, json: old });
+        files[key] = old;
+      }
+      localStorage.removeItem(was);
+    } catch {
+      /* next time */
+    }
+  }
 }
+/** All kept parts as they are now. */
+export const parts = () => files;
+/** A part that something else writes to disk (the photo list). */
+export const setPart = (key: string, json: string) => void (files[key] = json);
+/** Called after a part was written. */
+let heard: (key: string) => void = () => {};
+export const onWritten = (f: (key: string) => void) => void (heard = f);
+/** Nothing more is written: another project is taking this one's place. */
+let frozen = false;
+export function freeze(on: boolean) {
+  frozen = on;
+  if (on) for (const [k, w] of waiting) clearTimeout(w.timer), waiting.delete(k);
+}
+/** Work that would be cut off by opening another project, and what to say about it. */
+const holds = new Map<string, string>();
+export const hold = (key: string, why: string | null) => void (why ? holds.set(key, why) : holds.delete(key));
+export const held = () => [...holds.values()][0] ?? null;
 export function saved<T>(key: string): T | null {
   try {
     return files[key] ? (JSON.parse(files[key]) as T) : null;
@@ -31,10 +62,11 @@ const run = (key: string) => {
   waiting.delete(key);
   clearTimeout(w.timer);
   // one after another, so an older copy never lands on a newer one
-  chain = chain.then(w.write).then(() => void (failed = null), (e) => void (failed = String(e)));
+  chain = chain.then(w.write).then(() => ((failed = null), heard(key)), (e) => void (failed = String(e)));
 };
 /** Write this a moment from now (a newer call for the same key replaces it). */
 export function soon(key: string, write: () => unknown, ms = 500) {
+  if (frozen) return;
   const w = waiting.get(key);
   if (w) clearTimeout(w.timer);
   waiting.set(key, { write, timer: setTimeout(() => run(key), ms) });

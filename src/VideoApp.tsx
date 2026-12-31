@@ -10,6 +10,7 @@ import { Word } from "./captionEdit";
 import { CapStyle, DesignGroup, EngineGroup, ModelState } from "./CaptionPanel";
 import { CaptionTools, useCaptions } from "./useCaptions";
 import { TRow, TSel, Timeline } from "./Timeline";
+import { isProject, openProject } from "./project";
 import { loadCaptions, saveCaptions } from "./keep";
 import { TrailerTab } from "./TrailerTab";
 import { PreviewNote, usePlayer, usePreviewSource } from "./preview";
@@ -87,8 +88,8 @@ type Tab = "sync" | "cut" | "captions" | "edit" | "trailer";
 /** What this side of the app was doing, kept between launches. */
 type Kept = {
   tab: Tab; cutOpen: boolean; trailerItems: EditItem[];
-  sync: { clips: Item[]; recs: Item[]; report: Report | null; selectedClip: string | null; keepCam: boolean; fixDrift: boolean };
-  cap: { items: Item[]; sel: number; model: string; language: string; translate: boolean; tplId: string; scale: number; position: string; lines: number; wordsAt: number };
+  sync?: { clips: Item[]; recs: Item[]; report: Report | null; selectedClip: string | null; keepCam: boolean; fixDrift: boolean };
+  cap?: { items: Item[]; sel: number; model: string; language: string; translate: boolean; tplId: string; scale: number; position: string; lines: number; wordsAt: number };
 };
 
 /** One caption in the list. Drawn again only when it changes, so an hour of captions doesn't slow the video down. */
@@ -118,24 +119,24 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
   tabRef.current = tab;
 
   // sync state
-  const [clips, setClips] = useState<Item[]>(was?.sync.clips ?? []);
-  const [recs, setRecs] = useState<Item[]>(was?.sync.recs ?? []);
-  const [report, setReport] = useState<Report | null>(was?.sync.report ?? null);
+  const [clips, setClips] = useState<Item[]>(was?.sync?.clips ?? []);
+  const [recs, setRecs] = useState<Item[]>(was?.sync?.recs ?? []);
+  const [report, setReport] = useState<Report | null>(was?.sync?.report ?? null);
   const [syncing, setSyncing] = useState(false);
   const [step, setStep] = useState<Step | null>(null);
-  const [selectedClip, setSelectedClip] = useState<string | null>(was?.sync.selectedClip ?? null);
-  const [keepCam, setKeepCam] = useState(was?.sync.keepCam ?? true);
-  const [fixDrift, setFixDrift] = useState(was?.sync.fixDrift ?? true);
+  const [selectedClip, setSelectedClip] = useState<string | null>(was?.sync?.selectedClip ?? null);
+  const [keepCam, setKeepCam] = useState(was?.sync?.keepCam ?? true);
+  const [fixDrift, setFixDrift] = useState(was?.sync?.fixDrift ?? true);
   const [render, setRender] = useState<{ done: number; total: number; running: boolean; dir: string; failed: number } | null>(null);
 
   // captions state
-  const [capItems, setCapItems] = useState<Item[]>(was?.cap.items ?? []);
-  const [capSel, setCapSel] = useState(was?.cap.sel ?? 0);
+  const [capItems, setCapItems] = useState<Item[]>(was?.cap?.items ?? []);
+  const [capSel, setCapSel] = useState(was?.cap?.sel ?? 0);
   const [models, setModels] = useState<ModelState[]>([]);
-  const [model, setModel] = useState(was?.cap.model ?? "accurate");
+  const [model, setModel] = useState(was?.cap?.model ?? "accurate");
   const [download, setDownload] = useState<{ id: string; got: number; total: number } | null>(null);
-  const [language, setLanguage] = useState(was?.cap.language ?? "auto");
-  const [translate, setTranslate] = useState(was?.cap.translate ?? false);
+  const [language, setLanguage] = useState(was?.cap?.language ?? "auto");
+  const [translate, setTranslate] = useState(was?.cap?.translate ?? false);
   const [transcripts, setTranscripts] = useState<Record<string, Transcript>>({});
   const [capGen, setCapGen] = useState(0); // counts transcripts that arrived (new, or remembered)
   const [again, setAgain] = useState(false);
@@ -144,11 +145,11 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
   const [levels, setLevels] = useState<Record<string, number[]>>({});
   const [capRun, setCapRun] = useState<{ percent: number; latest: string } | null>(null);
   const [templates, setTemplates] = useState<Template[]>([]);
-  const [tplId, setTplId] = useState(was?.cap.tplId ?? "classic");
-  const [scale, setScale] = useState(was?.cap.scale ?? 1);
-  const [position, setPosition] = useState(was?.cap.position ?? ""); // "" = the template's own position
-  const [lines, setLines] = useState(was?.cap.lines ?? 0); // 0 = template default
-  const [wordsAt, setWordsAt] = useState(was?.cap.wordsAt ?? 0); // 0 = template default
+  const [tplId, setTplId] = useState(was?.cap?.tplId ?? "classic");
+  const [scale, setScale] = useState(was?.cap?.scale ?? 1);
+  const [position, setPosition] = useState(was?.cap?.position ?? ""); // "" = the template's own position
+  const [lines, setLines] = useState(was?.cap?.lines ?? 0); // 0 = template default
+  const [wordsAt, setWordsAt] = useState(was?.cap?.wordsAt ?? 0); // 0 = template default
   const burning: string | null = null;
   useKept("video", {
     tab, cutOpen: !!cutScene, trailerItems, sync: { clips, recs, report, selectedClip, keepCam, fixDrift },
@@ -161,6 +162,8 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
 
   // ---------- adding media
   const addPaths = useCallback(async (paths: string[]) => {
+    const project = paths.find(isProject);
+    if (project) return void openProject(project);
     if (tabRef.current === "cut") {
       const x = paths.find((p) => /\.(xml|fcpxml)$/i.test(p));
       window.dispatchEvent(new CustomEvent("jg-open-cut", { detail: x ? { xml: x } : { videos: paths } }));
@@ -515,7 +518,6 @@ export default function VideoApp({ modeSwitch, active }: { modeSwitch?: ReactNod
   return (
     <div className={`app video-app ${dragOver ? "drag-over" : ""}`} style={active ? undefined : { display: "none" }}>
       <header className="titlebar" data-tauri-drag-region>
-        <span className="brand" data-tauri-drag-region>JoshGrade</span>
         {modeSwitch}
         <div className="tabs" role="tablist" aria-label="Video tools">
           <button role="tab" aria-selected={tab === "sync"} className={tab === "sync" ? "on" : ""} onClick={() => setTab("sync")}>Sync</button>

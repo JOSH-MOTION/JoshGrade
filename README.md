@@ -125,6 +125,15 @@ Switch to **Video › Auto captions**, add a video and press **Generate captions
 - **Captions for Premiere**: the captions with their design and movement on a see-through video (ProRes 4444), to put on the track above your clip in Premiere, Resolve or Final Cut. The text is saved beside it as SRT. If a program shows them on black, tick *PNG video* and save again.
 - **Save**: SRT (CapCut, YouTube, Facebook, or to restyle in Premiere), WebVTT, plain transcript; **Burn captions into the video** (H.264 MP4 for Instagram/TikTok/WhatsApp) or **Add as a caption track** (switchable, instant).
 
+## Projects
+
+Each piece of work can be a project: one `.joshgrade` file with the timeline, captions, trailer, edits, synced clips and the photo list with its edits. The videos and photos stay where they are; the project only points to them, so don't move or delete them.
+
+- **File** (top left), or the keys: **Cmd/Ctrl+N** new, **O** open, **S** save, **Shift+S** save as. New projects go to *Documents › JoshGrade Projects* unless you choose another folder.
+- **File** also lists previous projects, newest first. Double-clicking a project in the Finder or Explorer, or dropping it on the window, opens it too.
+- An orange dot beside the name means there are changes that aren't saved in the project. Before another project opens, JoshGrade asks: *Save*, *Don't save* or *Cancel*. After *Don't save* a copy is still kept under *File › Left without saving* (the last 10 are kept).
+- Closing the app needs no saving: it opens again exactly where you were.
+
 ## Video: Timeline
 
 **Video › Timeline** is the full editor: open one video, or a synced timeline (XML) with several cameras.

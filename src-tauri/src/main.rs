@@ -15,6 +15,7 @@ use tauri::{Emitter, State};
 
 mod autocut;
 mod jobs;
+mod project;
 mod trailer;
 mod video;
 
@@ -752,6 +753,9 @@ fn work_dir(app: &tauri::AppHandle) -> Result<PathBuf, String> {
 /// The video work in progress (timeline, captions, edits), read once when the app starts.
 #[tauri::command]
 fn work_load(app: tauri::AppHandle) -> HashMap<String, String> {
+    if let Ok(d) = work_dir(&app) {
+        project::mend(&d);
+    }
     let Ok(rd) = work_dir(&app).and_then(|d| std::fs::read_dir(d).map_err(|e| e.to_string())) else { return HashMap::new() };
     rd.flatten()
         .map(|e| e.path())
@@ -867,7 +871,20 @@ async fn mask_download(app: tauri::AppHandle) -> Result<(), String> {
 }
 
 fn main() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Windows starts the app again for every project that is double-clicked: hand it to the one running
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _| match args.into_iter().skip(1).find(|a| project::is_project(a)) {
+        Some(p) => project::ask(app, p),
+        None => {
+            use tauri::Manager;
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.set_focus();
+            }
+        }
+    }));
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
@@ -877,6 +894,7 @@ fn main() {
             }
             Ok(())
         })
+        .manage(project::Asked(std::sync::Mutex::new(std::env::args().skip(1).find(|a| project::is_project(a)))))
         .manage(Arc::new(AppState::default()))
         .manage(Arc::new(video::VideoState::default()))
         .manage(Arc::new(jobs::Jobs::default()))
@@ -897,6 +915,13 @@ fn main() {
             work_save,
             work_missing,
             photos_rest,
+            project::project_asked,
+            project::project_home,
+            project::project_read,
+            project::project_write,
+            project::project_aside,
+            project::project_list,
+            project::project_swap,
             look_thumbs,
             export_lut,
             save_photo,
@@ -959,6 +984,15 @@ fn main() {
             autocut::lower_layout,
             autocut::edit_find_bad
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running JoshGrade");
+        .build(tauri::generate_context!())
+        .expect("error while running JoshGrade")
+        .run(|_app, _event| {
+            // a project double-clicked in the Finder
+            #[cfg(target_os = "macos")]
+            if let tauri::RunEvent::Opened { urls } = _event {
+                if let Some(p) = urls.iter().filter_map(|u| u.to_file_path().ok()).map(|p| p.to_string_lossy().into_owned()).find(|p| project::is_project(p)) {
+                    project::ask(_app, p);
+                }
+            }
+        });
 }
